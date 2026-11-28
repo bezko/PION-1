@@ -85,15 +85,31 @@ void pion1_bitstream_init(void)
     {
         dma_channel_config cfg = dma_channel_get_default_config(PION1_DMA_CAPTURE);
         channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
-        channel_config_set_read_increment(&cfg, true);
+        /*
+         * The source is the PIO RX FIFO, which is a register: the read
+         * pointer must NOT advance, or the DMA would walk off the FIFO
+         * into the other PIO registers.  The destination is the ring, so
+         * the write pointer DOES advance.
+         */
+        channel_config_set_read_increment(&cfg, false);
         channel_config_set_write_increment(&cfg, true);
-        channel_config_set_dreq(&cfg, DREQ_PIO0_RX0);
-        /* Circular: the read address wraps at the end of the ring. */
-        channel_config_set_ring(&cfg, false, PION1_RING_SIZE_BITS);
+        channel_config_set_dreq(&cfg, PIO_DREQ_NUM(pio0, PION1_SM_CAPTURE, false));
+        /*
+         * The ring wraps on the WRITE address: the DMA reads the PIO RX
+         * FIFO and writes into the ring, and the write pointer is the one
+         * that has to wrap back to the start of the ring.  The read
+         * address (the FIFO) must NOT wrap -- it is a register, not a
+         * buffer.
+         *
+         * The ring size is in BYTES: 512 words is 2048 bytes, which
+         * needs n = 11, and the buffer has to be aligned to that for the
+         * wrap to land on the right boundary.
+         */
+        channel_config_set_ring(&cfg, true, PION1_RING_SIZE_BITS);
         dma_channel_configure(PION1_DMA_CAPTURE, &cfg,
-                              pion1_capture_ring, /* write */
-                              pion1_capture_ring, /* read */
-                              PION1_CAPTURE_WORDS, false);
+                              pion1_capture_ring,          /* write */
+                              &pio0->rxf[PION1_SM_CAPTURE], /* read from the PIO RX FIFO */
+                              PION1_DMA_TRANSFER_COUNT, false);
     }
 
     /* ---------------- playback DMA ---------------- */
@@ -101,14 +117,20 @@ void pion1_bitstream_init(void)
         dma_channel_config cfg = dma_channel_get_default_config(PION1_DMA_PLAYBACK);
         channel_config_set_transfer_data_size(&cfg, DMA_SIZE_32);
         channel_config_set_read_increment(&cfg, true);
-        channel_config_set_write_increment(&cfg, true);
-        channel_config_set_dreq(&cfg, DREQ_PIO0_TX0);
+        /*
+         * The PIO TX FIFO is a register: writing to it must NOT advance
+         * the write pointer, otherwise the DMA writes past the FIFO into
+         * the neighbouring PIO registers -- including the PIO's
+         * instruction memory.
+         */
+        channel_config_set_write_increment(&cfg, false);
+        channel_config_set_dreq(&cfg, PIO_DREQ_NUM(pio0, PION1_SM_PLAYBACK, true));
         /* Circular on the read side so the ring wraps. */
-        channel_config_set_ring(&cfg, true, PION1_RING_SIZE_BITS);
+        channel_config_set_ring(&cfg, false, PION1_RING_SIZE_BITS);
         dma_channel_configure(PION1_DMA_PLAYBACK, &cfg,
                               &pio0->txf[PION1_SM_PLAYBACK], /* write to the FIFO */
                               pion1_playback_ring,           /* read from the ring */
-                              PION1_PLAYBACK_WORDS, false);
+                              PION1_DMA_TRANSFER_COUNT, false);
     }
 }
 

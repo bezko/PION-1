@@ -44,15 +44,15 @@ static inline uint32_t src_bit(const uint32_t *src, uint32_t mask, uint32_t pos)
  * below zero when the window has just been re-primed.
  */
 static int32_t window_slide(pion1_resampler_t *r, const uint32_t *src,
-                            uint32_t mask, uint32_t new_start, uint32_t L)
+                            uint32_t mask, uint64_t new_start, uint32_t L)
 {
     int32_t sum;
 
     if (!r->primed) {
-        uint32_t i;
+        uint64_t i;
         sum = 0;
         for (i = 0; i < L; i++) {
-            sum += (int32_t)src_bit(src, mask, new_start + i);
+            sum += (int32_t)src_bit(src, mask, (uint32_t)(new_start + i));
         }
         r->window_sum = (uint32_t)sum;
         r->win_start = new_start;
@@ -61,10 +61,10 @@ static int32_t window_slide(pion1_resampler_t *r, const uint32_t *src,
     }
 
     {
-        uint32_t old_start = r->win_start;
-        uint32_t old_end = old_start + L;
-        uint32_t new_end = new_start + L;
-        uint32_t i;
+        uint64_t old_start = r->win_start;
+        uint64_t old_end = old_start + L;
+        uint64_t new_end = new_start + L;
+        uint64_t i;
 
         sum = (int32_t)r->window_sum;
 
@@ -75,16 +75,16 @@ static int32_t window_slide(pion1_resampler_t *r, const uint32_t *src,
              */
             sum = 0;
             for (i = 0; i < L; i++) {
-                sum += (int32_t)src_bit(src, mask, new_start + i);
+                sum += (int32_t)src_bit(src, mask, (uint32_t)(new_start + i));
             }
         } else {
             /* Bits leaving the window: [old_start, new_start) */
             for (i = old_start; i < new_start; i++) {
-                sum -= (int32_t)src_bit(src, mask, i);
+                sum -= (int32_t)src_bit(src, mask, (uint32_t)i);
             }
             /* Bits entering the window: [old_end, new_end) */
             for (i = old_end; i < new_end; i++) {
-                sum += (int32_t)src_bit(src, mask, i);
+                sum += (int32_t)src_bit(src, mask, (uint32_t)i);
             }
         }
 
@@ -98,20 +98,20 @@ double pion1_resample_analog(pion1_resampler_t *r, const uint32_t *src,
                               uint32_t src_len)
 {
     uint32_t mask = (src_len >> 5) - 1u;
-    uint32_t pos = r->acc >> 16;
+    uint64_t pos = r->acc >> 16;
     uint32_t L = r->boxcar_len;
     double level;
 
     switch (r->tier) {
     case PION1_TIER_CRUDE:
-        level = src_bit(src, mask, pos) ? 1.0 : -1.0;
+        level = src_bit(src, mask, (uint32_t)pos) ? 1.0 : -1.0;
         break;
 
     case PION1_TIER_REMOD: {
-        uint32_t frac = r->acc & 0xFFFFu;
+        uint32_t frac = (uint32_t)(r->acc & 0xFFFFu);
         int32_t count = window_slide(r, src, mask, pos, L);
-        int32_t delta = (int32_t)src_bit(src, mask, pos + L) -
-                        (int32_t)src_bit(src, mask, pos);
+        int32_t delta = (int32_t)src_bit(src, mask, (uint32_t)(pos + L)) -
+                        (int32_t)src_bit(src, mask, (uint32_t)pos);
         int64_t interp = ((int64_t)count << 16) + ((int64_t)delta * (int64_t)frac);
         interp >>= 16;
         level = 2.0 * (double)interp / (double)L - 1.0;
@@ -134,12 +134,12 @@ uint32_t pion1_resample(pion1_resampler_t *r, const uint32_t *src,
                          uint32_t src_len)
 {
     uint32_t mask = (src_len >> 5) - 1u;   /* ring of src_len bits */
-    uint32_t pos = r->acc >> 16;
+    uint64_t pos = r->acc >> 16;
     uint32_t L = r->boxcar_len;
 
     switch (r->tier) {
     case PION1_TIER_CRUDE: {
-        uint32_t b = src_bit(src, mask, pos);
+        uint32_t b = src_bit(src, mask, (uint32_t)pos);
         r->acc += r->step_16_16;
         r->out = b;
         return b;
@@ -204,14 +204,14 @@ uint32_t pion1_resample(pion1_resampler_t *r, const uint32_t *src,
          * so the blend needs only two extra bit reads and no extra
          * bookkeeping.
          */
-        uint32_t frac = r->acc & 0xFFFFu;
+        uint32_t frac = (uint32_t)(r->acc & 0xFFFFu);
         int32_t count = window_slide(r, src, mask, pos, L);
         int32_t delta;
         int64_t count_interp;
         int64_t x, fb;
 
-        delta = (int32_t)src_bit(src, mask, pos + L) -
-                (int32_t)src_bit(src, mask, pos);
+        delta = (int32_t)src_bit(src, mask, (uint32_t)(pos + L)) -
+                (int32_t)src_bit(src, mask, (uint32_t)pos);
 
         count_interp = ((int64_t)count << 16) + ((int64_t)delta * (int64_t)frac);
         count_interp >>= 16;

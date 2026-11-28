@@ -522,6 +522,57 @@ static void test_resampler(void)
         }
         CHECK(ok, "every tier outputs a single bit");
     }
+
+    /*
+     * The source position must advance monotonically.
+     *
+     * The position is a fractional (16.16) counter, so if it is kept in 32
+     * bits it overflows after 2^16 source bits -- 131 ms at 500 kHz.  On
+     * overflow the read pointer snaps back to the start of the ring, which
+     * makes the decimator replay the first 131 ms over and over instead of
+     * reading forward.  That is invisible in a short render and very
+     * audible in a long one.
+     *
+     * The check runs the decimator well past the point where a 32-bit
+     * accumulator would have wrapped, and requires the position to keep
+     * increasing.
+     */
+    {
+        static uint32_t src[64];
+        pion1_resampler_t r;
+        uint32_t i;
+        uint64_t prev;
+        int ok = 1;
+        uint64_t at_wrap = 0;
+
+        for (i = 0; i < 64u; i++) {
+            src[i] = (uint32_t)(i * 2654435761u);
+        }
+
+        /* 500 kHz -> 44.1 kHz is the rate the output stage actually uses. */
+        pion1_resampler_init(&r, PION1_TIER_BOXCAR, 32u,
+                             (uint32_t)(((uint64_t)500000u << 16) / 44100u));
+
+        prev = r.acc;
+        /* 8000 output samples is well past the 5780 that a 32-bit
+         * accumulator would have survived. */
+        for (i = 0; i < 8000u; i++) {
+            pion1_resample_analog(&r, src, 64u * 32u);
+            if (r.acc <= prev) {
+                ok = 0;
+                break;
+            }
+            if (i == 5780u) {
+                at_wrap = r.acc;
+            }
+            prev = r.acc;
+        }
+
+        CHECK(ok, "the source position advances monotonically past 2^16 bits");
+        CHECK(at_wrap > 0x100000000ull,
+              "the position is wider than 32 bits (at 5780 samples it is %llu)",
+              (unsigned long long)at_wrap);
+    }
 }
 
 /* ------------------------------------------------------------------ */

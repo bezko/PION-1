@@ -278,25 +278,29 @@ Full details, including the timing budget and a bill of materials, are in
 
 ## Running it
 
-The console is USB CDC. On the host the port appears as a stable symlink,
-so it does not matter what order things are plugged in:
+The console is USB CDC. For a repeatable headless workflow, including from
+picoclaw, flash through `picotool` rather than relying on an automounted
+`RPI-RP2` volume:
 
 ```sh
-tools/pion1_flash.sh                  # build, flash, wait for the console
-python3 tools/pion1_console.py        # attach and print
+cmake --build build -j"$(nproc)"
+picotool load -f -x build/PION1.uf2
+python3 tools/pion1_console.py
 ```
 
-`tools/pion1_flash.sh` waits for the Pico in BOOTSEL mode, copies the
-UF2, and waits for the CDC to come back. If the Pico is running a build
-without USB support it is invisible to the host, so hold the **BOOTSEL**
-button while pressing **RESET** — the script takes it from there.
+`-f` resets a running PION/1 into BOOTSEL through its USB reset interface,
+and `-x` starts the new firmware after flashing. The port disappears and
+re-enumerates during this process; the console helper waits for it and uses
+the stable `/dev/serial/by-id/*PION-1*` path instead of `/dev/ttyACM0`.
 
-The firmware exposes the RP-series reset interface, so a running PION/1
-can be dropped into the bootloader over USB instead:
+If the application is hung or has no working USB interface, hold **BOOTSEL**
+while pressing **RESET**, then run `picotool load -v -x build/PION1.uf2`.
+`tools/pion1_flash.sh` remains available for the mass-storage workflow on
+desktops that mount `RPI-RP2` automatically.
 
-```sh
-picotool reboot -u -f
-```
+See [Reliable connection, flashing and recovery](docs/HARDWARE.md#reliable-connection-flashing-and-recovery)
+for 1200-baud reset, USB keep-alive requirements, recovery, SWD debugging,
+and RAM-only iteration.
 
 ---
 
@@ -323,7 +327,7 @@ paths.
 ## Documentation
 
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the signal flows, and why
-* [docs/HARDWARE.md](docs/HARDWARE.md) — analog front end, timing budget, BOM
+* [docs/HARDWARE.md](docs/HARDWARE.md) — reliable Pico access, analog front end, timing budget, BOM
 * [docs/BITDOMAIN.md](docs/BITDOMAIN.md) — notes on working in 1-bit signals
 
 The short version is also published as a web page at

@@ -56,6 +56,16 @@
  */
 #define PION1_RING_SIZE_BITS 11u
 
+/*
+ * Circular DMA transfer count.
+ *
+ * A circular DMA channel restarts its transfer when the count is reached,
+ * so the count has to be the whole ring.  The trigger then resets the
+ * pointer to the base address, which is what makes the ring wrap on the
+ * right boundary.
+ */
+#define PION1_DMA_TRANSFER_COUNT PION1_CAPTURE_WORDS
+
 /* PIO state machine assignment. */
 #define PION1_SM_CAPTURE 0u
 #define PION1_SM_PLAYBACK 1u

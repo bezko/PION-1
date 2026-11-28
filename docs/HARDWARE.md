@@ -29,44 +29,208 @@ would collide with the capture path.
 
 ---
 
-## The console
+## Reliable connection, flashing and recovery
 
-The firmware talks to the host over USB CDC. On the host it appears as
-`/dev/serial/by-id/usb-Raspberry_Pi_PION-1-if00` — the name is built from
-the USB product string and the chip's unique board ID, so it is stable
-across reboots and replugs and does not change when other USB devices
-are plugged in.
+The firmware talks to the host over USB CDC. `CMakeLists.txt` already
+contains the required stdio configuration:
 
-```sh
-python3 tools/pion1_console.py     # attach and print
-minicom -D /dev/serial/by-id/usb-Raspberry_Pi_PION-1-if00 -b 115200
+```cmake
+pico_enable_stdio_usb(PION1 1)
+pico_enable_stdio_uart(PION1 1)
 ```
 
-The firmware prints its banner whenever the host asserts DTR, so a host
-that attaches late, or re-attaches after a disconnect, gets the greeting
-as though it had been there all along.
+USB provides both the CDC console and the RP-series reset interface used by
+`picotool`. UART remains enabled as an independent fallback on GP4/GP5; it
+can be disabled with `pico_enable_stdio_uart(PION1 0)` when it is not needed.
 
-### Flashing
+### Canonical headless sequence
+
+Use this sequence from picoclaw, a script, or a shell. It does not require a
+desktop session, an automounted `RPI-RP2` volume, or a fixed `/dev/ttyACM0`
+name:
 
 ```sh
-tools/pion1_flash.sh
+cmake --build build -j"$(nproc)"
+picotool load -f -x build/PION1.uf2
+python3 tools/pion1_console.py
 ```
 
-This builds, waits for the Pico to appear in BOOTSEL mode, copies the
-UF2, and waits for the CDC to come back. If the Pico is running a build
-without USB support it will be invisible to the host, and BOOTSEL mode is
-the only way in: hold the **BOOTSEL** button while pressing **RESET**
-(or while plugging the cable in).
-
-The firmware exposes the RP-series reset interface, so a running PION/1
-can be dropped into the bootloader over USB without touching the
-buttons:
+`-f` asks a running, compatible application to reset into BOOTSEL through
+its reset interface. `-x` executes the new image after loading it. A
+separate `picotool reboot -u -f` is not needed before this command, although
+it is useful when the board should remain in BOOTSEL for inspection:
 
 ```sh
 picotool reboot -u -f
 ```
 
-That is what `--reboot` does in `tools/pion1_flash.sh`.
+The Pico SDK's 1200-baud reset support is another way to reach BOOTSEL:
+opening the CDC port at 1200 baud and closing it again triggers the
+Arduino-style reset "touch" when that SDK option is enabled. Prefer
+`picotool load -f -x` for automation because it also handles the load,
+reboot, and error reporting.
+
+The USB device **will disappear and enumerate again** during this sequence.
+That is normal, not a connection failure. Do not cache a tty number across
+flashes. `tools/pion1_console.py` waits for initial enumeration and selects
+`/dev/serial/by-id/*PION-1*`, which is stable across tty renumbering. Run it
+again after a reset; it is not a persistent reconnecting terminal.
+
+List the detected console ports with:
+
+```sh
+python3 tools/pion1_console.py --list
+```
+
+Once attached, the firmware prints its banner whenever the host asserts
+DTR. A host that attaches late therefore gets the same greeting as one that
+was present at boot. To use another terminal, pass the reported by-id path,
+for example:
+
+```sh
+minicom -D /dev/serial/by-id/*PION-1* -b 115200
+```
+
+Close other console programs before flashing or opening the port at 1200
+baud; two processes must not try to control the same serial connection.
+
+### When software reset does not work
+
+A hung application, an old image without USB stdio, or firmware that has
+broken its USB clock cannot honor the reset interface. Use the ROM
+bootloader, which does not depend on any application code:
+
+1. Close the console. Hold **BOOTSEL** while pressing **RESET**, or while
+   plugging in the USB cable.
+2. Check that the bootloader is visible:
+
+   ```sh
+   lsusb | grep -i '2e8a:0003'
+   picotool info
+   ```
+
+3. Flash directly through the bootloader and start the application:
+
+   ```sh
+   picotool load -v -x build/PION1.uf2
+   ```
+
+   `-f` is unnecessary when the ROM bootloader is already running. `-v`
+   verifies the flash contents before execution.
+
+Copying `build/PION1.uf2` to the `RPI-RP2` mass-storage volume is an
+alternative, not the preferred headless path. `tools/pion1_flash.sh` uses
+that method and therefore requires the volume to be mounted at
+`/media/$USER/RPI-RP2`. With `--reboot` it first tries
+`picotool reboot -u -f`; with `--no-build` it flashes the existing UF2.
+
+If even BOOTSEL is absent from `lsusb`, firmware is not the immediate
+problem. Use a known USB **data** cable (many cables are charge-only), try a
+direct host port instead of a hub, and inspect the kernel log with
+`dmesg -w` while replugging. If the device enumerates but cannot be opened,
+check serial-device permissions and whether another process has it open.
+
+### Keeping USB alive while the application runs
+
+USB reliability also depends on the application continuing to service its
+USB stack:
+
+* Keep USB and console work on **core 0**. PION/1 already puts its DSP loop
+  on **core 1** and moves the bit-clock and stream transfers into PIO + DMA,
+  so neither the CPU nor USB servicing is in the per-bit path.
+* Do not add long interrupt-disabled sections, blocking flash operations,
+  or busy loops that never yield on core 0. The control loop currently uses
+  nonblocking console input and services the watchdog on every iteration.
+* PION/1 does not write flash at runtime. If that changes, stop core 1 with
+  `multicore_lockout_start_blocking()` / `multicore_lockout_end_blocking()`
+  and follow the Pico SDK's interrupt-safe flash procedure. Otherwise core
+  1 can try to execute from XIP while flash is unavailable.
+* Keep `clk_usb` at **48 MHz**. `set_sys_clock_khz()` adjusts the dependent
+  clocks and is safer than custom `clock_configure()` calls. PION/1 sets
+  125 MHz explicitly; changing it also invalidates the PIO timing documented
+  below.
+
+The firmware already enables a two-second watchdog and feeds it from core
+0. That catches a stuck control loop, but it does not detect a core-1-only
+hang while core 0 continues feeding the watchdog. For stronger diagnostics,
+check `watchdog_caused_reboot()` during startup and report the reset reason
+over UART and over USB after the console connects.
+
+### Software escape hatch
+
+For experimental firmware, reserve an otherwise unused input as a physical
+way back to the ROM bootloader. At startup, before entering the main loops:
+
+```c
+#include "pico/bootrom.h"
+
+gpio_init(ESCAPE_PIN);
+gpio_pull_up(ESCAPE_PIN);
+if (!gpio_get(ESCAPE_PIN)) {
+    reset_usb_boot(0, 0);
+}
+```
+
+Holding that pin low at reset then reaches BOOTSEL even if the application
+would later hang. Do not use GP0, GP1, GP2, GP4, or GP5, which are already
+assigned by PION/1.
+
+### Most robust option: SWD plus UART
+
+For repeated firmware development, use a Raspberry Pi Debug Probe or a
+second Pico running `debugprobe`. Connect its SWDIO, SWCLK, and ground to
+the target's SWD header, following the probe's own pinout. Connect a 3.3 V
+UART adapter or the probe's UART to GP4 (target TX), GP5 (target RX), and
+ground, crossing TX/RX.
+
+This separates development access from the application's USB state:
+
+* OpenOCD can halt, flash, and debug a target whose application USB stack is
+  broken.
+* UART logging remains usable when USB enumeration fails or the application
+  crashes.
+* Breakpoints make a hang inspectable instead of forcing a blind reflash.
+* The target's USB port remains available for another function, such as
+  audio or MIDI.
+
+With a CMSIS-DAP probe and an OpenOCD installation that includes the RP2040
+configuration, flash the ELF directly:
+
+```sh
+openocd -f interface/cmsis-dap.cfg -f target/rp2040.cfg \
+    -c "program build/PION1.elf verify reset exit"
+```
+
+For interactive debugging, start OpenOCD without `-c "program ..."`, then
+connect GDB in another shell:
+
+```sh
+gdb-multiarch build/PION1.elf \
+    -ex 'target extended-remote localhost:3333' \
+    -ex 'load'
+```
+
+### Faster RAM-only iteration
+
+For a temporary experiment, add this after `add_executable()` and before
+`pico_add_extra_outputs()` in `CMakeLists.txt`:
+
+```cmake
+pico_set_binary_type(PION1 no_flash)
+```
+
+Then configure a separate build directory and load the resulting RAM image:
+
+```sh
+cmake -B build-ram -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build-ram -j"$(nproc)"
+picotool load -f -x build-ram/PION1.uf2
+```
+
+OpenOCD can load the ELF instead. RAM-only iteration avoids flash wear and
+shortens the edit/run cycle, but the program must be reloaded after reset or
+power-off. Remove the `no_flash` override before producing a firmware image
+for the instrument.
 
 ---
 

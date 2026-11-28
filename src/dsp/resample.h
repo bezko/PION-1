@@ -50,11 +50,26 @@ typedef struct {
     uint32_t step_16_16;   /* source bits consumed per output bit, 16.16 */
 
     /* --- state --- */
-    uint32_t acc;          /* source position, 16.16 */
-    int32_t err;           /* boxcar feedback accumulator, count domain */
-    int64_t err_frac;      /* remod feedback accumulator, 16.16 */
-    uint32_t window_sum;   /* ones in the current boxcar window */
-    uint32_t win_start;    /* absolute start of the current window */
+    /*
+     * The source position is 64 bits wide.
+     *
+     * It is tempting to keep it in 32 bits, since the source is a ring and
+     * the position is masked anyway.  But the accumulator holds a *fractional*
+     * position, and a 32-bit accumulator overflows after only 2^16 source
+     * bits -- 131 ms at 500 kHz.  When it overflows the position snaps back
+     * to the start of the ring, which is only harmless when the ring length
+     * happens to divide 2^16.  For any other ring length the read pointer
+     * jumps backwards mid-stream and the output repeats itself.
+     *
+     * 64 bits gives 2^48 source bits, about 89 years at 500 kHz, so the
+     * position never wraps in practice and the ring mask alone decides
+     * where the read pointer lands.
+     */
+    uint64_t acc;         /* source position, 16.16 */
+    int32_t err;          /* boxcar feedback accumulator, count domain */
+    int64_t err_frac;     /* remod feedback accumulator, 16.16 */
+    uint32_t window_sum;  /* ones in the current boxcar window */
+    uint64_t win_start;   /* absolute start of the current window */
     uint32_t out;          /* previous output bit */
     uint32_t primed;       /* window_sum is valid */
     uint32_t primed_before;/* the feedback integrator has been seeded */
