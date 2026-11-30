@@ -15,9 +15,16 @@ numbers are called out so they can be checked against real parts.
 |---|---|---|
 | GP0 | in | capture input — the flip-flop's Q output |
 | GP1 | out | flip-flop clock, driven by PIO side-set |
-| GP2 | out | playback output — the 1-bit signal |
+| GP2 | out | playback output when built with `-DPION1_PLAYBACK_PIN=2` |
 | GP3 | out (optional) | modulator clock, for the experiments below |
 | GP4/GP5 | UART | console fallback (stdio) |
+| GP15 | out | playback output — the 1-bit signal (default) |
+
+The playback pin is selected at build time (`PION1_PLAYBACK_PIN`, see
+`src/pinout.h`). It defaults to **GP15**, the pin that carries the
+feedback piezo, so the synth is audible on a bare board with no analog
+output stage. Build with `-DPION1_PLAYBACK_PIN=2` for the documented GP2
+output that feeds the reconstruction filter.
 
 GP1 and GP3 are driven by the PIO, so they must not be used as ordinary
 GPIO. `pio_gpio_init()` takes care of the function select.
@@ -172,8 +179,9 @@ if (!gpio_get(ESCAPE_PIN)) {
 ```
 
 Holding that pin low at reset then reaches BOOTSEL even if the application
-would later hang. Do not use GP0, GP1, GP2, GP4, or GP5, which are already
-assigned by PION/1.
+would later hang. Do not use GP0, GP1, GP4, or GP5, which are already
+assigned by PION/1. GP2 is free when the playback output is on GP15 (the
+default); GP15 is free when the playback output is on GP2.
 
 ### Most robust option: SWD plus UART
 
@@ -319,23 +327,38 @@ The 1-bit output has to be turned back into an analog signal. This is a
 reconstruction filter: the fundamental plus controlled noise.
 
 ```
-   GP2 ──▶ [RC low-pass] ──▶ [buffer/amp] ──▶ output
-            fc ≈ 5–15 kHz
+   GP15 ──▶ [2-pole RC] ──▶ [buffer/amp] ──▶ output
+             fc ≈ 8–10 kHz
 ```
 
+GP15 is the default playback pin (`-DPION1_PLAYBACK_PIN=15`); substitute
+GP2 if the build uses `-DPION1_PLAYBACK_PIN=2`. The filter and everything
+downstream are identical.
+
 The reconstruction filter's cutoff sets how much of the noise the 1-bit
-process generates survives. The 1-bit noise is broadband, so:
+process generates survives. That noise is **shaped**, not flat: the output
+modulator's `(1 − z⁻¹)²` transfer function puts the quantisation error
+above the audio band, which is why the filter matters more than its name
+suggests.
 
-* too low a cutoff and the treble is gone, but the noise is too;
-* too high and the raw quantisation noise is audible.
+* **One pole at 5–15 kHz** — not enough. The in-band part is small, but the
+  slope above ~6 kHz is only 6 dB/octave and the residual is audible. This
+  is the single most common "the pitch is right but it hisses" report.
+* **Two poles at 8–10 kHz** — the practical minimum. Measured on the
+  rendered stream, two poles at 16 kHz give 15 dB SNR; moving the corner
+  down to 8–10 kHz trades a little top octave for a much lower noise floor.
+* **Three poles at 12 kHz** — the best of the simple options. Against an
+  ideal 20 kHz limit the same stream measures 26 dB.
 
-For most tones, a single-pole RC at 5–15 kHz is enough. A second-order
-filter (two RC stages, or one RC into an op-amp) is better if the noise is
-too prominent.
+AC-couple the output as well: a 1 µF capacitor into 10 kΩ is a ~16 Hz DC
+block. It matters because a constant word is a DC level, not silence —
+muting the synth holds the pin at the 1-bit zero (50 % density), and without a block that
+step would end up in the amplifier.
 
-The reconstruction filter is the numerical equivalent of the boxcar
-average in the host renderer, which is why the rendered WAV sounds like the
-hardware is supposed to.
+The host renderer models two RC poles at 18 kHz, a 40 kHz pole and the
+~16 Hz DC block (`tools/render_synth.c`); `tools/analyse_stream.py` models
+two poles at 16 kHz. Both are there so a filter change can be auditioned
+and measured before it is soldered.
 
 ---
 
@@ -365,6 +388,92 @@ one-shot-per-bit clock. It is not used by the default path.
 
 ---
 
+## The synth on the piezo pin
+
+The default build drives the 1-bit playback stream out on **GP15** —
+physical pin **20** — which is also where the feedback piezo sits. It is the
+shortest path to hearing the synth: a passive piezo is a capacitor, so it
+acts as a crude reconstruction filter and the audio band comes out with no
+analog stage at all.
+
+Two cautions, both about the pad:
+
+* **Put 1 kΩ in series with the piezo.** The stream can toggle every bit
+  period (500 kHz), and for a capacitive load the average current is
+  `I = C·V·f`. A 10 nF piezo at a 500 kHz toggle rate draws ≈16.5 mA,
+  far above the RP2040 pad's ~4 mA continuous / 12 mA absolute maximum.
+  1 kΩ caps it at ≈3.3 mA and, together with the piezo's own capacitance,
+  gives a ≈16 kHz low-pass — close to the filter the analog stage would
+  have provided. Without the resistor the pad is overstressed.
+* **Level.** This is a bench-level whisper, not line level. It is for
+  "is the synth running, and does the tune sound right", not for listening.
+
+The console banner says which pin carries the output and whether the PIO
+owns it. Build with `-DPION1_PLAYBACK_PIN=2` to move the synth to GP2 for
+the analog output stage.
+
+### Reading a level out of the host renderers
+
+The renderers write WAVs scaled so that **1.0 = 100 % modulation** of the
+1-bit stream (32767.0). Until this was fixed they used 20000.0, which made
+every "peak % FS" reading 4.3 dB pessimistic and sent two debugging passes
+after a level problem that was half as large as it looked. If a level is
+quoted in a log, check which scale produced it.
+
+The modulator's own ceiling is `PION1_DAC_MAX_INPUT` (24576, 0.75 of full
+scale). A render that peaks above 75 % is being *clamped*, not just loud:
+`render_notes` clamps on write, so an overload appears as a flat top.
+
+### The envelope release used to underflow
+
+`voice_tick`'s release branch was `p->env -= (p->env >> 3) + 1u`. When the
+decay step had already brought the envelope to zero, that became `0 - 1`,
+i.e. `0xFFFFFFFF`, which the next word read as a full-scale level. On the
+shipped arrangement that was **36 one-word full-scale transients** — a click
+on the tail of about a third of the notes, and the spike the renderer's peak
+was reporting instead of the note. The release is a saturating subtract now,
+and `level` is clamped as a second line of defence.
+
+### Two listening tests, and what a silence means
+
+The console has two steady stimuli that freeze the synth and drive the same
+delta-sigma modulator at 0.75 full scale:
+
+| Key | Stimulus | Use |
+|---|---|---|
+| `t` | 440 Hz | plain "is anything coming out" test |
+| `g` | 200 → 5000 Hz sweep, 5 Hz every 4.1 ms | finds the transducer's resonance |
+| `l` | 262 523 1046 2093 3136 4186 Hz, 0.75 s on / 0.35 s off, looping | says *which* pitches come out |
+| `o` | transpose incoming notes 0 → +12 → +24 → +36 semitones | moves a phrase into the audible band while it plays |
+
+A passive piezo disc is a resonant transducer. Off resonance — 440 Hz is
+well below it — it can be 20-30 dB quieter than at its 3-5 kHz peak, so a
+silent `t` is not proof that the pad is dead. `g` crosses the whole band
+in about four seconds; if the sweep is audible and `t` is not, the
+transducer is fine and the *notes* are simply too low to hear.
+
+If `g` is also silent while `v` still reports full-scale modulation
+(popcount 3..29 per word, ~50 % ones), the firmware path is closed and the
+fault is downstream of the pad:
+
+* an **active buzzer** — it has its own oscillator, so a 50 % density
+  stream only moves its average DC and it will not track the audio;
+* a **moving-coil speaker** — 1 kΩ in series is a 42 dB attenuator;
+  a speaker needs the GP2 output and the analog stage, not this pin;
+* **no transducer, or a transducer on the wrong pin** — GP15 is physical
+  pin 20, ground is pin 18 (or 23), and the 1 kΩ must be in series.
+
+---
+
+## GP15 is the playback pin, and only that
+
+There is no buzzer driver. The pin has exactly one owner — the playback
+PIO state machine — so nothing in the firmware can take GP15 away from the
+1-bit stream. The console `b` and `p` keys remain as no-ops that print a
+reminder rather than doing anything.
+
+---
+
 ## The clock
 
 The PIO timing assumes a 125 MHz system clock. That is the RP2040's
@@ -390,7 +499,8 @@ If you change the system clock, the bit rate changes with it: it is
 | 2 | 100 nF ceramic | decoupling | close to the ICs |
 | 1 | 10 kΩ | comparator pull-up | value sets the edge rate |
 | 1 | 100 kΩ | feedback resistor | start value, tune it |
-| 2 | 10 kΩ + 100 nF | reconstruction filter | RC low-pass |
+| 2 | 10 kΩ + 100 nF | reconstruction filter | one pole each; two stages, fc ≈ 8–10 kHz |
+| 1 | 1 µF | output DC block | into 10 kΩ it gives ≈16 Hz |
 | 1 | TL072 or similar | output buffer | dual op-amp |
 | — | 100 nF ceramic | decoupling | close to the ICs |
 
@@ -405,10 +515,14 @@ chain is short enough that a single mistake is hard to find later.
    console (`python3 tools/pion1_console.py`). If there is no output,
    check the USB cable — many are charge-only.
 
-2. **Playback.** Without any input hardware, connect GP2 through a 100 nF
-   capacitor to a scope or to the reconstruction filter. You should see a
-   440 Hz square wave. If you do not, the problem is in the firmware or
-   the PIO, not the analog side.
+2. **Playback.** Without any input hardware, connect the playback pin —
+   GP15 by default, GP2 with `-DPION1_PLAYBACK_PIN=2` — through a 100 nF
+   capacitor to a scope or to the reconstruction filter. Press `t` on the
+   console for the steady 440 Hz test tone: the pin should carry a 500 kHz
+   stream whose density traces 440 Hz. (Without the tone, the density is
+   whatever the synth's envelope is doing, which is harder to trigger on.)
+   If the pin is dead, the problem is in the firmware or the PIO, not the
+   analog side; `v` reports whether the pad is actually toggling.
 
 3. **Output filter.** Build the reconstruction filter and confirm the
    square wave becomes a sine. This is where a wrong RC value shows up
@@ -444,7 +558,17 @@ any analyser that can trigger on a rising edge will do. Look for:
   playback ring is being filled: `pion1_playback_push()` returns 0 when the
   ring is full.
 * **The output is noisy but the pitch is right** — the reconstruction
-  filter is too wide. Lower its cutoff.
+  filter is too shallow. The playback path is a second-order delta-sigma
+  modulator: its noise is *shaped*, so the in-band part is small but the
+  part above ~6 kHz is not. One RC pole at 16 kHz is not enough to remove
+  it; use two poles at 8–10 kHz, or three at 12 kHz.
+* **A steady low thump at the ring rate** (~30 Hz, i.e. 15 625/512) — the
+  playback ring is not aligned to its size. The DMA's ring mode wraps an
+  *address mask*, not the array that was passed to it, so a 512-word ring
+  must start on a 2048-byte boundary. Misaligned, the DMA reads whatever
+  sits in front of the array (on this build, the 48-word RAM vector table)
+  once per revolution. The firmware panics at boot if it is misaligned and
+  the console banner prints the ring address and its alignment.
 * **The pitch drifts** — the two PIO state machines are not running in
   sync. They must be enabled with `pio_enable_sm_mask_in_sync()`, never
   with separate `pio_sm_set_enabled()` calls.
@@ -454,8 +578,51 @@ any analyser that can trigger on a rising edge will do. Look for:
 ## Known issues
 
 * The capture ring's write position is not tracked by the DSP, so the
-  sampler plays a stale buffer rather than the newest audio.
+  bench sampler plays a stale buffer rather than the newest audio. The
+  synth path does not read the capture ring.
 * There is no input protection on the analog front end. Do not connect
   the Pico's GPIO to anything above 3.3 V.
 * The comparator's input range does not include ground on the LM393; the
   LM311 does, but needs a pull-up.
+
+---
+
+### Why a sweep is not enough, and what the ladder adds
+
+A sweep answers "is anything getting through", not "which band gets
+through": the ear follows the glide and by the end it has forgotten where
+the glide started, so a sweep that is loud only above 1.5 kHz still gets
+reported as "audible". That is exactly the report that arrived — "clean
+whistle across the whole 4 s" — and it does not distinguish a transducer
+that reproduces 200 Hz from one that only rings at 3 kHz.
+
+`l` removes the ambiguity: six fixed pitches, each held 0.75 s with a gap
+after it, 262 Hz to 4186 Hz. The answer is a list of steps, not an
+impression, and the list maps directly onto the fix:
+
+| Steps heard | Diagnosis | Fix |
+|---|---|---|
+| 1-2 only | transducer radiates only above ~1 kHz | transpose +24, or accept that it is a tweeter |
+| all 6 | band is fine, the arrangement is just quiet | more sustain, less peak headroom loss |
+| 5-6 only | narrow resonance, no bass at all | not a music transducer; move to GP2 + analog stage |
+| none, but `g` audible | contradiction — re-run `g`, then suspect the ladder path | reflash |
+
+`o` is the same experiment applied to a phrase: it cycles the whole line
+0 → +12 → +24 → +36 semitones, so the tune can be walked up the spectrum by
+ear while it plays. Notes already sounding keep their pitch; the change
+lands on the next note.
+
+`render_notes --transpose N` renders the same shift on the host, so the
+spectrum can be checked without ears. Measured energy distribution of the
+shipped arrangement:
+
+| Band | no transpose | +24 semitones |
+|---|---|---|
+| 100-300 Hz | 34.5 % | 0.1 % |
+| 300-600 Hz | 59.4 % | 5.2 % |
+| 600-1200 Hz | 0.2 % | 31.7 % |
+| 1200-2500 Hz | 0.3 % | 59.2 % |
+
+Peak and RMS are unchanged (-3.25 dBFS peak, -17.7 dBFS RMS), which is the
+point: transposing moves the same energy into a band the transducer can
+radiate, without touching the level, the envelope or the headroom logic.

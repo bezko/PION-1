@@ -37,6 +37,9 @@
 #include "hardware/pio.h"
 #include "hardware/dma.h"
 #include "hardware/structs/dma_debug.h"
+
+/* Pin map.  PION1_PIN_PLAYBACK_OUT comes from here; see src/pinout.h. */
+#include "pinout.h"
 /* Bit rate of the 1-bit stream: exactly 500 kHz. */
 #define PION1_FS_HZ 500000u
 
@@ -52,29 +55,42 @@
 
 /*
  * The DMA ring wraps on a 2^n BYTE boundary, so a 512-word (2048 byte) ring
- * needs n = 11.
+ * needs n = 11.  The ring arrays are aligned to that byte size (see
+ * bitstream.c): the wrap is an address mask, not a pointer to the array.
  */
 #define PION1_RING_SIZE_BITS 11u
+#define PION1_RING_BYTES     (1u << PION1_RING_SIZE_BITS)
 
 /*
  * Circular DMA transfer count.
  *
- * A circular DMA channel restarts its transfer when the count is reached,
- * so the count has to be the whole ring.  The trigger then resets the
- * pointer to the base address, which is what makes the ring wrap on the
- * right boundary.
+ * A ring-mode channel wraps its ADDRESS on the ring boundary but still
+ * decrements TRANS_COUNT, and disables itself when the count reaches zero.
+ * So the count cannot be "one ring": that stops the channel after 512 words
+ * (32.8 ms).  It has to be effectively endless; 2^32 words is 76 hours at
+ * 15 625 words/s.
  */
-#define PION1_DMA_TRANSFER_COUNT PION1_CAPTURE_WORDS
+#define PION1_DMA_TRANSFER_COUNT 0xFFFFFFFFu
+
+/*
+ * Playback prefill: half the ring is filled with the idle word before the
+ * DMA starts, and the write cursor starts half a ring ahead.  That gives
+ * the audio core a 16 ms cushion, so a late timer wake-up does not make the
+ * DMA read a word that has not been written yet.
+ */
+#define PION1_PLAYBACK_PREFILL (PION1_PLAYBACK_WORDS / 2u)
 
 /* PIO state machine assignment. */
 #define PION1_SM_CAPTURE 0u
 #define PION1_SM_PLAYBACK 1u
 #define PION1_SM_MODCLOCK 2u
 
-/* Default pin assignment (see docs/HARDWARE.md). */
-#define PION1_PIN_CAPTURE_IN 0u   /* GP0  -- comparator / flip-flop Q */
-#define PION1_PIN_CAPTURE_CLK 1u  /* GP1  -- flip-flop clock (side-set) */
-#define PION1_PIN_PLAYBACK_OUT 2u /* GP2  -- 1-bit output to the amplifier */
+/*
+ * Default pin assignment: see src/pinout.h.  The capture pins are fixed;
+ * the playback output defaults to GP15 (the piezo pin) so the synth is
+ * audible without the analog output stage, and falls back to GP2 when
+ * configured with -DPION1_PLAYBACK_PIN=2.
+ */
 
 /* Clocks. */
 #define PION1_CLK_CAPTURE 125.0f  /* 1 MHz instruction rate, 2 instr/bit */
@@ -98,6 +114,24 @@ void pion1_bitstream_start(void);
 void pion1_bitstream_stop(void);
 
 /*
+ * Point the capture state machine at the playback pin instead of the
+ * comparator, and return a snapshot of the capture ring.
+ *
+ * Both SMs share one 500 kHz timebase and the pad's input path still
+ * reflects what the PIO is driving, so this is a bit-exact loopback of the
+ * real output stream through the real silicon -- with no jumper, no scope
+ * and no analog stage.  It is the only in-firmware proof that the playback
+ * pin carries audio rather than a constant level.
+ *
+ * The capture SM is left back on PION1_PIN_CAPTURE_IN before returning.
+ */
+int pion1_capture_loopback(uint32_t *dst, uint32_t words);
+
+/* Copy the newest `words` words of the playback ring (what the DSP has just
+ * rendered and queued for the DMA).  Returns the number copied. */
+uint32_t pion1_playback_ring_sample(uint32_t *dst, uint32_t words);
+
+/*
  * The capture ring's write position, in bits.
  *
  * The DMA runs in circular mode over the whole ring, so the amount of data
@@ -111,10 +145,19 @@ uint32_t pion1_capture_bits_available(void);
 const uint32_t *pion1_capture_ring_ptr(void);
 uint32_t pion1_capture_ring_bits(void);
 
-/* The playback ring's read position, in words. */
+/* Words queued in the playback ring and not yet fetched by the DMA. */
 uint32_t pion1_playback_words_pending(void);
+
+/* Same value, named for what it is used for in reporting. */
+uint32_t pion1_playback_fill_words(void);
 
 /* Write one word into the playback ring.  Returns false if the ring is full. */
 int pion1_playback_push(uint32_t word);
+
+/* Address of the playback ring, and whether it satisfies the DMA's wrap
+ * alignment.  Reported by the console banner; the firmware panics at boot
+ * if the answer is ever "no". */
+uintptr_t pion1_playback_ring_addr(void);
+int pion1_playback_ring_aligned(void);
 
 #endif /* PION1_BITSTREAM_H */

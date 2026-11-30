@@ -12,9 +12,19 @@ firmware/
 *.wav
 *.pyc
 __pycache__/
+*.dot
 
 # Editor / OS noise
 .vscode/
 .idea/
 *.swp
 .DS_Store
+
+# Local scratch / removed sources kept for recovery
+.trash/
+
+# Local build/test scratch
+build-host/
+scratch/
+.commandcode/
+.cfg.log

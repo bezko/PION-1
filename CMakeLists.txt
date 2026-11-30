@@ -19,11 +19,11 @@ set(PION1_VERSION "0.1.0")
 # harness, so they must not include any Pico SDK header.
 # ---------------------------------------------------------------------------
 set(PION1_DSP_SOURCES
-    src/dsp/bitops.c
-    src/dsp/mixer.c
-    src/dsp/resample.c
-    src/dsp/sine_table.c
-    src/dsp/voices.c
+    src/dsp/dac.c
+    src/dsp/sine_amp.c
+    src/synth.c
+    src/synth_table.c
+    src/midi.c
 )
 
 set(PION1_APP_SOURCES
@@ -65,6 +65,23 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     PION1_VERSION="${PION1_VERSION}"
+)
+
+# ---------------------------------------------------------------------------
+# Playback output pin.
+#
+# 15 = the piezo pin (physical pin 20).  A passive piezo driven by the
+# 500 kHz 1-bit stream is audible on a bare board, which is the quickest
+# way to hear the synth without the analog output stage.  GP15 is the only
+# owner of that pin: the buzzer driver has been removed.
+#
+# 2 = the documented output pin for the reconstruction filter / amplifier.
+# ---------------------------------------------------------------------------
+set(PION1_PLAYBACK_PIN 15 CACHE STRING
+    "GPIO number for the 1-bit playback (synth) output")
+
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    PION1_PIN_PLAYBACK_OUT=${PION1_PLAYBACK_PIN}
 )
 
 # ---------------------------------------------------------------------------

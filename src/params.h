@@ -35,7 +35,7 @@ enum {
     PION1_P_WG_LEVEL = 11,
     PION1_P_WG_FEEDBACK = 12,
     PION1_P_IDLE = 13,      /* idle pattern for unused mixer slots */
-    PION1_P_TAIL = 14,      /* unused, reserved */
+    PION1_P_SYNTH_ON = 14,  /* 0 = mute, 1 = the synth sounds */
     PION1_P_VERSION = 15
 };
 

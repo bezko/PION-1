@@ -166,7 +166,18 @@ int main(int argc, char **argv)
 
             for (s = 0; s < nsamples; s++) {
                 double level = pion1_resample_analog(&rs, ring, ring_words * 32u);
-                pcm[s] = (int16_t)(level * 20000.0);
+                /* Full-scale reference, clamped: 1.0 is 100 % modulation
+                 * of the 1-bit stream.  See tools/render_notes.c. */
+                {
+                    double v = level * 32767.0;
+
+                    if (v > 32767.0) {
+                        v = 32767.0;
+                    } else if (v < -32768.0) {
+                        v = -32768.0;
+                    }
+                    pcm[s] = (int16_t)v;
+                }
             }
             free(ring);
         }

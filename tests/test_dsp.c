@@ -27,8 +27,12 @@
 #include "bitops.h"
 #include "sine_table.h"
 #include "mixer.h"
+#include "dac.h"
+#include "sine_amp.h"
 #include "resample.h"
 #include "voices.h"
+#include "synth.h"
+#include "midi.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -704,18 +708,583 @@ static void test_fm(void)
             }
         }
         carrier_fm = tone_magnitude(words, 4096u * 32u, 440.0);
-        lower = tone_magnitude(words, 4096u * 32u, 240.0);
-        upper = tone_magnitude(words, 4096u * 32u, 640.0);
+        lower = tone_magnitude(words, 4096u * 32u, 340.0);
+        upper = tone_magnitude(words, 4096u * 32u, 540.0);
 
-        CHECK(lower > 0.02, "FM produces the lower sideband (%.4f)", lower);
-        CHECK(upper > 0.02, "FM produces the upper sideband (%.4f)", upper);
+        CHECK(lower > 0.02, "FM produces the lower sideband at fc-fm (%.4f)", lower);
+        CHECK(upper > 0.02, "FM produces the upper sideband at fc+fm (%.4f)", upper);
         CHECK(carrier_fm < carrier,
               "FM spreads the energy across the sidebands (%.4f < %.4f)",
               carrier_fm, carrier);
+
+        /*
+         * A single-tone FM spectrum has energy only at fc +/- n*fm.  The
+         * n = 2 pair at 240/640 Hz must therefore be absent; if it is not,
+         * the modulator is advancing at twice its configured rate.
+         */
+        CHECK(tone_magnitude(words, 4096u * 32u, 240.0) < 0.02,
+              "no sideband at fc-2fm (modulator ratio is 1x)");
+        CHECK(tone_magnitude(words, 4096u * 32u, 640.0) < 0.02,
+              "no sideband at fc+2fm (modulator ratio is 1x)");
+    }
+}
+
+
+
+/* ------------------------------------------------------------------ */
+
+/*
+ * The 1-bit DAC.
+ *
+ * A delta-sigma modulator is only correct if its *average* output tracks its
+ * input: that average is what the reconstruction filter turns back into a
+ * voltage.  These checks pin that down (DC in -> density out), plus the
+ * property that matters for the audio: the loop must stay stable at the
+ * deepest input the voice bank can hand it.
+ */
+static void test_dac(void)
+{
+    static double word_mean[2048];
+
+    SECTION("dac");
+
+    {
+        pion1_dac_t d;
+        uint32_t i;
+        uint32_t ones = 0;
+        const uint32_t n = 4000u;
+
+        pion1_dac_init(&d);
+        for (i = 0; i < n; i++) {
+            ones += pion1_dac_bit(&d, PION1_DAC_FULL / 2);
+        }
+        {
+            double density = (double)ones / (double)n;
+
+            CHECK(fabs(density - 0.75) < 0.01,
+                  "DC at +0.5 FS rebuilds as 0.75 density (got %.4f)", density);
+        }
+    }
+
+    {
+        pion1_dac_t d;
+        uint32_t i;
+        uint32_t ones = 0;
+        const uint32_t n = 4000u;
+
+        pion1_dac_init(&d);
+        for (i = 0; i < n; i++) {
+            ones += pion1_dac_bit(&d, -PION1_DAC_FULL / 4);
+        }
+        {
+            double density = (double)ones / (double)n;
+
+            CHECK(fabs(density - 0.375) < 0.01,
+                  "DC at -0.25 FS rebuilds as 0.375 density (got %.4f)", density);
+        }
+    }
+
+    {
+        /* Deepest input the voices can produce: the loop must not railed
+         * or ring.  A stable modulator keeps the density proportional. */
+        pion1_dac_t d;
+        uint32_t i;
+        uint32_t ones = 0;
+        const uint32_t n = 8000u;
+
+        pion1_dac_init(&d);
+        for (i = 0; i < n; i++) {
+            ones += pion1_dac_bit(&d, PION1_DAC_MAX_INPUT);
+        }
+        {
+            double density = (double)ones / (double)n;
+            double want = 0.5 + 0.5 * (double)PION1_DAC_MAX_INPUT /
+                                (double)PION1_DAC_FULL;
+
+            CHECK(fabs(density - want) < 0.01,
+                  "the loop stays stable at full drive (density %.4f, want %.4f)",
+                  density, want);
+        }
+    }
+
+    {
+        /* A 1 kHz tone through the loop: the word-rate mean must be that
+         * tone, which is what the reconstruction filter sees. */
+        pion1_dac_t d;
+        uint32_t i;
+        double sumsq = 0.0;
+        const uint32_t words = 512u;
+        const double wps = 15625.0;
+        const double f0 = 1000.0;
+        const double amp = 12000.0;
+
+        pion1_dac_init(&d);
+        for (i = 0; i < words * 32u; i++) {
+            double x = amp * sin(2.0 * M_PI * f0 * (double)i / 500000.0);
+            uint32_t bit = pion1_dac_bit(&d, (int32_t)x);
+
+            if ((i & 31u) == 0u) {
+                word_mean[0] = 0.0;
+            }
+            word_mean[0] += (bit ? 1.0 : -1.0);
+            if ((i & 31u) == 31u) {
+                uint32_t w = i / 32u;
+
+                (void)wps;
+                word_mean[w & 2047u] = word_mean[0] / 32.0;
+            }
+        }
+        for (i = 64; i < words; i++) {
+            double v = word_mean[i & 2047u];
+
+            sumsq += v * v;
+        }
+        {
+            double rms = sqrt(sumsq / (double)(words - 64u));
+            double want = (amp / (double)PION1_DAC_FULL) / sqrt(2.0);
+
+            CHECK(fabs(rms - want) < 0.02,
+                  "a 1 kHz tone survives the modulator (rms %.4f, want %.4f)",
+                  rms, want);
+        }
     }
 }
 
 /* ------------------------------------------------------------------ */
+
+/*
+ * MIDI parser and event ring.
+ *
+ * The parser is what makes the board an instrument instead of a player, so
+ * the cases that matter are the ones a naive parser gets wrong: velocity 0
+ * as note off, realtime bytes interleaved inside a message, sysex that must
+ * not swallow the next note, and a stray ASCII key that must still reach
+ * the console.
+ */
+static int midi_expect(pion1_midi_parser_t *p, uint8_t status, uint8_t d0,
+                       uint8_t d1, uint8_t kind, uint8_t pitch)
+{
+    pion1_midi_event_t ev;
+    int r0;
+    int r1;
+    int r2 = 0;
+
+    r0 = pion1_midi_feed(p, status);
+    r1 = pion1_midi_feed(p, d0);
+    if (r1) {
+        r2 = pion1_midi_feed(p, d1);
+    }
+
+    (void)r0;
+    (void)r1;
+
+    if (r2 < 2) {
+        return 0;
+    }
+    if (!pion1_midi_pop(&ev)) {
+        return 0;
+    }
+    return ev.kind == kind && ev.pitch == pitch;
+}
+
+static void test_midi(void)
+{
+    pion1_midi_parser_t p;
+    pion1_midi_event_t ev;
+    uint32_t i;
+
+    SECTION("midi parser");
+
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+
+    CHECK(pion1_midi_busy(&p) == 0, "parser idle after init");
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0,
+          "an ASCII key is not MIDI (console keeps it)");
+    CHECK(pion1_midi_busy(&p) == 0, "a stray key does not open a message");
+    CHECK(pion1_midi_pop(&ev) == 0, "a stray key queues nothing");
+
+    /* Note on: status, then two data bytes. */
+    CHECK(pion1_midi_feed(&p, 0x90u) == 1, "note-on status consumed");
+    CHECK(pion1_midi_busy(&p) != 0, "mid-message after a status byte");
+    CHECK(pion1_midi_feed(&p, 60u) == 1, "pitch consumed");
+    CHECK(pion1_midi_busy(&p) != 0, "still mid-message after one data byte");
+    CHECK(pion1_midi_feed(&p, 100u) == 2, "velocity completes the event");
+    CHECK(pion1_midi_busy(&p) == 0, "parser idle again after a message");
+    CHECK(pion1_midi_pop(&ev) == 1, "note-on queued");
+    CHECK(ev.kind == PION1_MIDI_NOTE_ON && ev.pitch == 60u,
+          "note-on carries the pitch (kind %u pitch %u)",
+          (unsigned)ev.kind, (unsigned)ev.pitch);
+    CHECK(pion1_midi_pop(&ev) == 0, "exactly one event per message");
+
+    /* Between messages a key is a key again: no running status. */
+    CHECK(pion1_midi_feed(&p, (uint8_t)'s') == 0,
+          "console key still works between messages");
+
+    /* Note off, on a non-zero channel. */
+    CHECK(midi_expect(&p, 0x82u, 60u, 64u,
+                      PION1_MIDI_NOTE_OFF, 60u), "note-off on channel 3");
+
+    /* Velocity 0 on a note-on is the conventional note off. */
+    CHECK(midi_expect(&p, 0x95u, 67u, 0u,
+                      PION1_MIDI_NOTE_OFF, 67u), "note-on velocity 0 is a note off");
+
+    /* Velocity is carried in the message but not in the event. */
+    CHECK(midi_expect(&p, 0x90u, 69u, 1u,
+                      PION1_MIDI_NOTE_ON, 69u), "velocity 1 still plays");
+
+    /* All notes off: CC 123 and CC 120. */
+    CHECK(midi_expect(&p, 0xB0u, 123u, 0u,
+                      PION1_MIDI_ALL_OFF, 0u), "CC 123 is all notes off");
+    CHECK(midi_expect(&p, 0xB1u, 120u, 0u,
+                      PION1_MIDI_ALL_OFF, 0u), "CC 120 is all notes off");
+
+    /* A CC that is not all-off produces no event but is consumed. */
+    CHECK(pion1_midi_feed(&p, 0xB0u) == 1, "CC status consumed");
+    CHECK(pion1_midi_feed(&p, 7u) == 1, "CC number consumed");
+    CHECK(pion1_midi_feed(&p, 100u) == 1, "CC value consumed, no event");
+    CHECK(pion1_midi_pop(&ev) == 0, "volume CC queues nothing");
+
+    /* Pitch bend: consumed, no event. */
+    CHECK(pion1_midi_feed(&p, 0xE0u) == 1, "pitch-bend status consumed");
+    CHECK(pion1_midi_feed(&p, 0u) == 1, "pitch-bend LSB consumed");
+    CHECK(pion1_midi_feed(&p, 64u) == 1, "pitch-bend MSB consumed, no event");
+    CHECK(pion1_midi_pop(&ev) == 0, "pitch bend queues nothing");
+
+    /* Realtime clock bytes inside a message must not disturb it. */
+    CHECK(pion1_midi_feed(&p, 0x90u) == 1, "note-on opens a message");
+    CHECK(pion1_midi_feed(&p, 0xF8u) == 1, "clock byte inside a message");
+    CHECK(pion1_midi_busy(&p) != 0, "clock byte leaves the message open");
+    CHECK(pion1_midi_feed(&p, 72u) == 1, "pitch after a clock byte");
+    CHECK(pion1_midi_feed(&p, 0xF8u) == 1, "second clock byte");
+    CHECK(pion1_midi_feed(&p, 90u) == 2, "message completes despite clocks");
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 72u,
+          "event survives interleaved clock bytes");
+
+    /* Sysex: dropped cleanly, and the next note still parses. */
+    CHECK(pion1_midi_feed(&p, 0xF0u) == 1, "sysex start consumed");
+    CHECK(pion1_midi_feed(&p, 0x7Du) == 1, "sysex data consumed");
+    CHECK(pion1_midi_feed(&p, 0x01u) == 1, "sysex data consumed");
+    CHECK(pion1_midi_feed(&p, 0xF7u) == 1, "sysex end consumed");
+    CHECK(pion1_midi_busy(&p) == 0, "parser idle after sysex");
+    CHECK(midi_expect(&p, 0x90u, 62u, 80u,
+                      PION1_MIDI_NOTE_ON, 62u), "note parses after sysex");
+
+    /* Ring overflow drops the newest and counts it. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    for (i = 0; i < PION1_MIDI_RING_WORDS + 8u; i++) {
+        (void)pion1_midi_feed(&p, 0x90u);
+        (void)pion1_midi_feed(&p, (uint8_t)(i & 0x7Fu));
+        (void)pion1_midi_feed(&p, 100u);
+    }
+    CHECK(pion1_midi_dropped() == 8u,
+          "ring overflow drops %u newest events (expected 8)",
+          (unsigned)pion1_midi_dropped());
+    {
+        uint32_t n = 0u;
+
+        while (pion1_midi_pop(&ev)) {
+            n++;
+        }
+        CHECK(n == PION1_MIDI_RING_WORDS,
+              "the ring holds %u events (got %u)",
+              (unsigned)PION1_MIDI_RING_WORDS, (unsigned)n);
+    }
+
+    pion1_midi_reset_ring();
+}
+
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+
+/*
+ * The synth voice bank.
+ *
+ * The checks cover what is invisible on the bench: the note is allocated and
+ * tuned correctly, the slow attack really is slow, a held note sustains, a
+ * release reaches exactly zero, a fourth note steals a voice, and mute
+ * returns the 1-bit zero rather than full negative DC.
+ */
+static void test_synth(void)
+{
+    static pion1_synth_t s;
+    uint32_t i;
+
+    SECTION("synth");
+
+    pion1_synth_init(&s);
+    CHECK(s.enabled == 1u, "the synth starts enabled");
+    CHECK(pion1_synth_tick(&s, 65535u) == 0x55555555u,
+          "silence is the 1-bit zero");
+
+    pion1_synth_note_on(&s, 69);
+    CHECK(s.voice[0].active == 1u, "note on allocates a voice");
+    CHECK(s.voice[0].pitch == 69u, "the voice remembers its pitch");
+    CHECK(s.voice[0].increment == pion1_note_step[69],
+          "A4 uses the A4 phase step");
+    CHECK(s.voice[0].fm_k != 0u, "the default voice has FM on");
+
+    /* The default envelope is the slow one: after one word the envelope
+     * must be nowhere near full scale. */
+    CHECK(s.voice[0].env == 0u, "the envelope starts at zero");
+    (void)pion1_synth_tick(&s, 65535u);
+    CHECK(s.voice[0].env > 0u && s.voice[0].env < 100u,
+          "the slow attack ramps from near zero (env %u after 1 word)",
+          (unsigned)s.voice[0].env);
+
+    for (i = 0; i < 4000u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env == 65535u, "the slow attack reaches full scale");
+
+    /* Sustain: a held note must not decay. */
+    for (i = 0; i < 20000u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env == 65535u,
+          "a held note keeps full envelope after 1.3 s (env %u)",
+          (unsigned)s.voice[0].env);
+    CHECK(s.voice[0].active == 1u, "a held note is still active");
+
+    /* A fast envelope for the release test: 1 ms attack, 30 ms release. */
+    pion1_synth_init(&s);
+    pion1_synth_set_env_preset(&s, PION1_SYNTH_ENV_PLUCK);
+    pion1_synth_note_on(&s, 69);
+    for (i = 0; i < 64u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env == 65535u, "the pluck attack is immediate");
+    pion1_synth_note_off(&s, 69);
+    CHECK(s.voice[0].hold == 0u, "note off clears the sustain flag");
+    for (i = 0; i < 500u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env == 0u && s.voice[0].active == 0u,
+          "note off releases the voice to silence");
+
+    /* Polyphony: three notes, then a fourth steals a voice. */
+    pion1_synth_note_on(&s, 60);
+    pion1_synth_note_on(&s, 64);
+    pion1_synth_note_on(&s, 67);
+    (void)pion1_synth_tick(&s, 65535u);
+    CHECK(s.voice[0].active && s.voice[1].active && s.voice[2].active,
+          "three notes occupy three voices");
+    pion1_synth_note_on(&s, 72);
+    (void)pion1_synth_tick(&s, 65535u);
+    {
+        uint32_t n = 0u;
+
+        for (i = 0; i < PION1_SYNTH_VOICES; i++) {
+            if (s.voice[i].active && s.voice[i].pitch == 72u) {
+                n++;
+            }
+        }
+        CHECK(n == 1u, "a fourth note is voice-stolen, not dropped");
+    }
+
+    /* All notes off releases everything. */
+    pion1_synth_all_notes_off(&s);
+    for (i = 0; i < 500u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    {
+        uint32_t n = 0u;
+
+        for (i = 0; i < PION1_SYNTH_VOICES; i++) {
+            if (s.voice[i].active) {
+                n++;
+            }
+        }
+        CHECK(n == 0u, "all notes off released every voice");
+    }
+
+    /* Transpose applies at note start. */
+    pion1_synth_set_transpose(&s, 12);
+    pion1_synth_note_on(&s, 69);
+    {
+        int ok = 0;
+
+        for (i = 0; i < PION1_SYNTH_VOICES; i++) {
+            if (s.voice[i].active &&
+                s.voice[i].increment == pion1_note_step[81]) {
+                ok = 1;
+            }
+        }
+        CHECK(ok, "transpose +12 starts the note an octave up");
+    }
+    pion1_synth_all_notes_off(&s);
+    for (i = 0; i < 500u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+
+    /* Mute must be the 1-bit zero, not all zeros (full negative DC). */
+    pion1_synth_set_enabled(&s, 0);
+    CHECK(pion1_synth_tick(&s, 65535u) == 0x55555555u,
+          "mute produces the 1-bit zero");
+    pion1_synth_set_enabled(&s, 1);
+
+    /* A rendered chord must sit around the 1-bit zero, not at a rail. */
+    {
+        uint32_t ones = 0;
+        uint32_t prev = 0;
+        uint32_t changes = 0;
+
+        pion1_synth_init(&s);
+        pion1_synth_note_on(&s, 60);
+        pion1_synth_note_on(&s, 64);
+        pion1_synth_note_on(&s, 67);
+        for (i = 0; i < 4000u; i++) {
+            uint32_t w = pion1_synth_tick(&s, 65535u);
+
+            ones += pion1_popcount32(w);
+            if (i != 0u && w != prev) {
+                changes++;
+            }
+            prev = w;
+        }
+        CHECK(ones > 4000u * 32u * 42u / 100u &&
+              ones < 4000u * 32u * 58u / 100u,
+              "a chord stays centred on 50 %% density (%u ones of %u)",
+              (unsigned)ones, (unsigned)(4000u * 32u));
+        CHECK(changes > 1000u,
+              "the voices modulate the density (%u changes)", (unsigned)changes);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
+/*
+ * FM in the synth bank.
+ *
+ * Phase modulation must put energy at fc +/- n*fm and nowhere else: with the
+ * modulator off the carrier stands alone; with it on the sidebands appear
+ * and take energy from the carrier.
+ */
+static void test_synth_fm(void)
+{
+    static pion1_synth_t s;
+    static uint32_t words[4096];
+    uint32_t w;
+    double carrier, lower, upper, carrier_fm;
+
+    SECTION("synth fm");
+
+    /* --- unmodulated --- */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    pion1_synth_note_on(&s, 69);
+    s.voice[0].env = 65535u;
+    s.voice[0].attack = 0;
+    s.voice[0].increment = PION1_PHASE_STEP(440.0, 500000u);
+    for (w = 0; w < 4096u; w++) {
+        words[w] = pion1_synth_tick(&s, 65535u);
+    }
+    carrier = tone_magnitude(words, 4096u * 32u, 440.0);
+    lower = tone_magnitude(words, 4096u * 32u, 240.0);
+    upper = tone_magnitude(words, 4096u * 32u, 640.0);
+    CHECK(carrier > 0.15, "the unmodulated carrier is strong (%.4f)", carrier);
+    CHECK(lower < 0.02, "no sideband without FM (%.4f)", lower);
+    CHECK(upper < 0.02, "no sideband without FM (%.4f)", upper);
+
+    /* --- modulated at 100 Hz, index 0.1 cycles ---
+     * The index is deliberately small so the J1 sidebands dominate: that is
+     * what makes "the modulator runs at its configured rate" testable.  At
+     * index 0.5 cycles J2 is larger than J1, so the order of the pairs says
+     * nothing about the rate. */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 26u);
+    pion1_synth_note_on(&s, 69);
+    s.voice[0].env = 65535u;
+    s.voice[0].attack = 0;
+    s.voice[0].increment = PION1_PHASE_STEP(440.0, 500000u);
+    s.voice[0].fm_increment = PION1_PHASE_STEP(100.0, 500000u);
+    for (w = 0; w < 4096u; w++) {
+        words[w] = pion1_synth_tick(&s, 65535u);
+    }
+    carrier_fm = tone_magnitude(words, 4096u * 32u, 440.0);
+    lower = tone_magnitude(words, 4096u * 32u, 340.0);
+    upper = tone_magnitude(words, 4096u * 32u, 540.0);
+    CHECK(lower > 0.02, "FM produces the lower sideband at fc-fm (%.4f)", lower);
+    CHECK(upper > 0.02, "FM produces the upper sideband at fc+fm (%.4f)", upper);
+    CHECK(carrier_fm < carrier,
+          "FM spreads energy into the sidebands (%.4f < %.4f)",
+          carrier_fm, carrier);
+    CHECK(tone_magnitude(words, 4096u * 32u, 240.0) < 0.3 * lower,
+          "the fc-2fm sideband is well below fc-fm (modulator is 1x, not 2x)");
+    CHECK(tone_magnitude(words, 4096u * 32u, 640.0) < 0.3 * upper,
+          "the fc+2fm sideband is well below fc+fm (modulator is 1x, not 2x)");
+
+    /* FM can be turned off on a sounding voice: it is applied immediately,
+     * not at the next note. */
+    pion1_synth_set_fm(&s, 1u, 0u);
+    CHECK(s.voice[0].fm_k == 0u, "FM can be turned off on a held note");
+}
+
+/* ------------------------------------------------------------------ */
+
+/*
+ * Pitch.
+ *
+ * The defect this replaces was subtle from the outside: the old 1-bit
+ * wavetable produced a waveform whose average had a tone in it only barely.
+ * So the test measures exactly what a listener hears at the word rate: the
+ * word's mean level is the reconstructed signal, and the note's fundamental
+ * must dominate it.  FM is off here, so this is a clean single tone.
+ */
+static void test_synth_pitch(void)
+{
+    static pion1_synth_t s;
+    uint32_t i;
+    const uint32_t words = 2000u;
+    const double wps = 15625.0;
+    double re = 0.0;
+    double im = 0.0;
+    double total = 0.0;
+    double mean = 0.0;
+    double f0;
+    double share;
+
+    SECTION("synth pitch");
+
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    pion1_synth_note_on(&s, 69);
+
+    /* Skip the slow attack and hold at full level. */
+    s.voice[0].env = 65535u;
+    s.voice[0].attack = 0;
+
+    f0 = 500000.0 * (double)pion1_note_step[69] / 4294967296.0;
+
+    for (i = 0; i < words; i++) {
+        uint32_t w = pion1_synth_tick(&s, 65535u);
+        double x = (double)pion1_popcount32(w) / 32.0 * 2.0 - 1.0;
+        double phase = 2.0 * M_PI * f0 * (double)i / wps;
+
+        if (i >= 64u) {
+            re += x * cos(phase);
+            im -= x * sin(phase);
+            total += x * x;
+            mean += x;
+        }
+    }
+    mean /= (double)(words - 64u);
+    total -= mean * mean * (double)(words - 64u);
+    {
+        double n = (double)(words - 64u);
+        double amplitude = 2.0 * sqrt(re * re + im * im) / n;
+        double signal = amplitude * amplitude / 2.0;
+
+        share = (total > 0.0) ? (signal / (total / n)) : 0.0;
+    }
+
+    CHECK(pion1_note_step[69] > 0u, "A4 has a phase step");
+    CHECK(share > 0.60,
+          "the fundamental dominates the reconstructed word stream "
+          "(%.1f %% of the power at %.1f Hz)", share * 100.0, f0);
+}
 
 int main(void)
 {
@@ -728,6 +1297,11 @@ int main(void)
     test_resampler();
     test_voices();
     test_fm();
+    test_synth();
+    test_synth_fm();
+    test_dac();
+    test_synth_pitch();
+    test_midi();
 
     printf("\n---------------------\n");
     printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -130,7 +130,12 @@ uint32_t pion1_voice_osc_word(pion1_voice_t *v)
             mod = (int64_t)(m ? depth_bits : (uint32_t)(0u - depth_bits));
             mod = (mod * (int64_t)v->fm_index) >> 16;
             fm_mod = (uint32_t)mod;
-            v->fm_phase += v->fm_increment;
+            /*
+             * The modulator phase is advanced by pion1_voice_osc(), which is
+             * called once per bit below.  Advancing it here as well ran the
+             * modulator at twice the requested ratio, which put the
+             * sidebands at fc +/- 2*fm instead of fc +/- fm.
+             */
         }
 
         if (pion1_voice_osc(v, fm_mod)) {

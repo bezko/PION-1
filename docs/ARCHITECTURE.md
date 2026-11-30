@@ -19,9 +19,9 @@ else in the project is a multiple of that:
 | Word | 32 bits | the width of the PIO shift registers |
 | Word period | 64 µs | 32 × 2 µs |
 | Word rate | 15 625 Hz | 500 kHz / 32 |
-| Capture ring | 32 ms | 512 words |
-| Playback ring | 32 ms | 512 words |
-| Sine base note | 61.04 Hz | 500 kHz / 8192 |
+| Capture ring | 32.8 ms | 512 words |
+| Playback ring | 32.8 ms | 512 words |
+| Sine table base note | 61.04 Hz | 500 kHz / 8192 (legacy table only) |
 
 The capture and playback state machines use **different clock dividers** —
 the capture SM runs two instructions per bit at `clkdiv = 125`, the playback
@@ -91,26 +91,114 @@ Six times the margin. See `docs/HARDWARE.md` for the full analysis.
 ### Playback (output)
 
 ```
-mixer ─▶ playback ring ─▶ DMA ─▶ PIO SM1 ─▶ GP2 ─▶ reconstruction filter ─▶ amplifier
+MIDI notes ─▶ 3 FM voices ─▶ amplitude sum ─▶ delta-sigma modulator
+                                                        │ one bit per 2 µs
+                                                        ▼
+playback ring ─▶ DMA ─▶ PIO SM1 ─▶ GP15 (default) / GP2 ─▶ filter ─▶ amp
 ```
 
 `out pins, 1` with autopull at 32 bits means the DMA hands over a whole
-word at a time and the PIO shifts it out one bit per cycle.
+word at a time and the PIO shifts it out one bit per cycle. The playback
+pin is selected at build time (`PION1_PLAYBACK_PIN`, see `src/pinout.h`):
+GP15 by default because that is the piezo pin, GP2 for the documented
+analog output stage.
 
-### The DSP (core 1)
+### The audio core (core 1)
 
 Core 1 wakes every 64 µs, renders one word and pushes it into the playback
-ring. Three voice types feed the mixer:
+ring. What it renders is the voice bank in `src/synth.c`:
 
-| Voice | Source | Status |
+| Piece | Source | Status |
 |---|---|---|
-| `V_OSC` | the 1-bit sine table, with FM and wave shaping | complete |
-| `V_SAMP` | the capture ring, resampled | complete, but see below |
-| `V_WG` | a Karplus-Strong delay line in the bit domain | implemented, untuned |
+| Note source | MIDI input on USB CDC (`src/midi.c`) | complete |
+| Three FM voices | Q15 sine + phase modulation + envelope, `src/synth.c` | complete |
+| Output DAC | second-order error-feedback modulator, `src/dsp/dac.c` | complete |
+
+A word of silence (no voice sounding) is `0x55555555`, the 1-bit zero, not
+a modulator idling pattern, so a gap between phrases carries no shaped
+noise at all.
+
+The bit-domain voices (`V_OSC`, `V_SAMP`, `V_WG`) and their slot mixer are
+still in the tree and still tested, but the firmware does not run them:
+they are the bench for `tools/render_host` and `tools/render_synth`, and
+the reason the mixer and resampler sections below exist.
 
 ---
 
-## The mixer in detail
+## The output voice: amplitude sine, then one bit
+
+The arrangement that ships is three sine voices summed in the amplitude
+domain and quantised to one bit at the output rate:
+
+```
+phase accumulator ─▶ sine_amp table (Q15, 1024 entries)
+                  ─▶ amplitude envelope (1 ms attack, 16.16 decay)
+                  ─▶ sum of the voices            (±0.75 full scale)
+                  ─▶ second-order error-feedback modulator
+                  ─▶ one bit at 500 kHz
+```
+
+`src/dsp/dac.c` is the modulator. Its error feedback is
+
+```
+v  = x + 2·e1 − e2
+q  = sign(v)              (+1 or −1, i.e. one bit)
+e1 = v − q
+e2 = previous e1
+```
+
+which is a noise transfer function of `(1 − z⁻¹)²`: 12 dB per octave, with
+the quantisation noise pushed up towards Nyquist and the audio band left
+clean. The input is clamped to ±24576 (0.75 of full scale), the deepest
+the loop stays stable at, and the sum is scaled by the number of sounding
+voices so a single note runs at half scale and a three-note chord at three
+quarters.
+
+**Why not a 1-bit wavetable, replayed faster?** That was the first
+implementation: an 8192-bit delta-sigma sine, read at a variable rate. The
+noise inside that table had been shaped for 61.04 Hz. Replaying it 4× or
+7× faster scales the *whole spectrum*, including the shaped noise, and
+aliases it back into the audio band. Measured, a single voice had a
+signal-to-noise ratio of +4 dB and the three-voice mix −1 dB — white noise
+with a tone buried in it. Modulating at the output rate keeps the shaping
+tied to 500 kHz, so the in-band noise floor is roughly 65 dB down at every
+pitch.
+
+---
+
+## The synth
+
+`src/synth.c` is a three-voice sine bank with phase modulation and an
+amplitude envelope. Voice allocation matches the pitch first (a repeated
+note restarts the voice it left behind), then steals the quietest voice.
+
+FM is applied as a phase offset on the carrier: a modulator sine at
+`ratio ×` the carrier frequency is scaled by the index and added to the
+carrier phase before the table lookup. Index 0 skips the second lookup
+entirely. The index is in Q8 cycles, so 256 is one full cycle of carrier
+phase deviation — the classic FM index in radians is `2π × index / 256`.
+
+The envelope is an amplitude envelope, not a density. Attack, decay and
+release are voice settings latched at note start; the presets are slow
+(250 ms attack, ~1.5 s release, the default), pluck (1 ms, 30 ms) and pad
+(840 ms, 3 s). A held note sustains at full level; note off starts the
+release, and an attack still in progress is cut short so a key released
+mid-ramp never finishes it.
+
+When no voice is sounding for a whole word, `pion1_synth_tick()` returns
+`0x55555555`, the 1-bit zero, and the modulator loop is reset — so silence
+is silent rather than shaped noise. Muting returns the same word rather
+than 0, which in this density domain is full negative DC.
+
+---
+
+## The mixer in detail (bench path)
+
+> This mixer is **not** in the playback path. It is kept for the bit-domain
+> experiments and the tests. The note about bit-stealing and rotation below
+> is why the synth does not use it: stealing slots costs each voice
+> most of its bits, and the aliasing the rotation spreads out is still
+> noise.
 
 The mixer is the piece that makes the 1-bit approach work across multiple
 voices, so it is worth describing precisely.
@@ -162,7 +250,10 @@ standard trick in 1-bit synthesis.
 
 ---
 
-## The resampler in detail
+## The resampler in detail (bench path)
+
+> Not in the playback path. The firmware does not read the capture ring;
+> the sampler is used by the bench renderers and the tests.
 
 Reading a captured stream at a rate that is not a multiple of the capture
 rate is the hardest part of the project.
@@ -212,10 +303,14 @@ so the blend costs two extra bit reads and no extra bookkeeping.
 
 ---
 
-## The sine table
+## The legacy bit-domain sine table (bench path)
 
-The oscillator's waveform is a **2048-bit quarter cycle** — 64 words — that
-is mirrored and inverted to make the full 8192-bit cycle.
+The shipped oscillator reads `src/dsp/sine_amp.c`: 1024 signed Q15 entries,
+indexed by `phase >> 22`. This section describes the older bit-domain table
+that is still in the tree for the bench renderers.
+
+The waveform is a **2048-bit quarter cycle** — 64 words — that is mirrored
+and inverted to make the full 8192-bit cycle.
 
 It is generated by running a first-order delta-sigma modulator over a
 quarter sine. A first-order DSM produces a 1-bit stream whose running
@@ -275,9 +370,10 @@ core, so this is sufficient without any lock.
 These are the things that are not finished yet, stated plainly:
 
 * **The sampler does not track the DMA write position.** It reads the whole
-  capture ring rather than the newest audio, so it will play a stale
-  buffer. The DMA's current read address gives the position directly and
-  the fix is small, but it is not done.
+  capture ring rather than the newest audio, so the bench sampler will
+  play a stale buffer. The DMA's current read address gives the position
+  directly and the fix is small, but it is not done. The synth path
+  does not touch the capture ring.
 * **The console UI is a placeholder.** A handful of serial keys, not a
   real interface.
 * **The waveguide voice is untuned.** It produces plausible output but the
@@ -285,4 +381,4 @@ These are the things that are not finished yet, stated plainly:
 * **The analog front end has not been built.** All the timing in this
   repository is calculated, not measured.
 * **The capture ring's read position is not tracked** on the DSP side, so
-  the sampler has no idea how much valid data there is.
+  the bench sampler has no idea how much valid data there is.

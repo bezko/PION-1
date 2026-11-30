@@ -4,9 +4,9 @@
 
 PION/1 is a musical instrument that lives entirely in the 1-bit domain. There
 is no 16-bit sample, no 24-bit accumulator, no floating point anywhere in the
-signal path. Every voice produces a stream of bits, every control parameter
-is a number of *slots*, and the analog front end reconstructs the waveform
-from nothing but the density of ones in that stream.
+signal path. The arrangement is a bank of sine voices whose sum is turned into
+one bit every 2 µs by a noise-shaping modulator, and the analog front end
+reconstructs the waveform from nothing but the density of ones in that stream.
 
 It runs on an RP2040 at a bit rate of exactly **500 kHz**.
 
@@ -28,9 +28,10 @@ The consequences ripple through the whole design:
 
 | Concern | 16-bit world | PION/1 |
 |---|---|---|
-| A voice's amplitude | a float or fixed-point field | the number of slots it owns in a 32-bit word |
-| Mixing | add, then clamp | bit-steal: louder voices take slots from quieter ones |
-| Oscillator | a lookup table of amplitudes | a 2048-bit quarter-cycle of a sine |
+| A voice's amplitude | a fixed-point field | a Q15 sine and an amplitude envelope |
+| Mixing | add, then clamp | add the voices, then noise-shape the sum to one bit |
+| The output | a 16-bit sample | one bit at 500 kHz, with 12 dB/octave of noise shaping |
+| A level control | a multiplier | on the bench path, the number of slots a voice owns |
 | Filtering | multiply and accumulate | count the ones in a window |
 
 None of this is a limitation in disguise. It is a different set of tools, and
@@ -50,18 +51,17 @@ it produces a sound with a character you cannot easily get otherwise.
                  │              side-set clock               │
                  │                   │                       │
                  │  ┌────────────────┴─────────────────┐     │
-                 │  │             core 1 (DSP)          │     │
-                 │  │  sampler ─┐                      │     │
-                 │  │  osc ─────┼──▶ mask-select mixer │     │
-                 │  │  waveguide┘        (32 slots)    │     │
+                 │  │           core 1 (audio)          │     │
+                 │  │  MIDI notes ─▶ 3 sine voices     │     │
+                 │  │             ─▶ delta-sigma DAC    │     │
                  │  └────────────────┬─────────────────┘     │
                  │                   │                       │
                  │  ┌────────────────┴─────────────────┐     │
-                 │  │             core 0 (control)     │     │
-                 │  │  parameters, UI, housekeeping    │     │
+                 │  │          core 0 (control)         │     │
+                 │  │  console, parameters, watchdog    │     │
                  │  └──────────────────────────────────┘     │
                  │                                          │
-                 │  PIO SM1 ◀── playback ring ◀── mixer      │──▶ analog out
+                 │  PIO SM1 ◀── playback ring ◀── DAC word   │──▶ GP15 / GP2
                  │  (500 kHz)                                │
                  └──────────────────────────────────────────┘
 ```
@@ -77,9 +77,9 @@ audio**, and the word rate is 15 625 words per second.
 
 ### The two cores
 
-* **Core 1 (DSP)** renders one word every 64 µs and pushes it into the
-  playback ring. It has a hard deadline, so nothing else is allowed to run
-  on it.
+* **Core 1 (audio)** applies the MIDI events, renders one word every 64 µs
+  and pushes it into the playback ring. It has a hard deadline, so nothing
+  else is allowed to run on it.
 * **Core 0 (control)** owns the parameters, the console UI and the
   housekeeping. It publishes parameter updates through a lock-free
   single-writer block.
@@ -87,42 +87,89 @@ audio**, and the word rate is 15 625 words per second.
 The split is not decoration: a USB enumeration or a `printf` on core 0 would
 otherwise cause an audible dropout.
 
+The playback ring is 512 words and the DMA wraps it with an **address mask**,
+so the array must start on a 2048-byte boundary (`__attribute__((aligned))`
+in `src/pio/bitstream.c`). Get that wrong and the hardware reads the bytes in
+front of the array instead of the end of it — on this build, the 48-word RAM
+vector table, replayed once per revolution at 30.5 Hz. The firmware panics at
+boot if a ring is misaligned, and the console banner prints the address so the
+check can be made from the host:
+
+```
+dma: playback ring 0x20000800, aligned
+```
+
 ---
 
 ## The pieces
 
-### The sine table is a bit stream
+### The playback voices: amplitude sine, then a 1-bit DAC
 
-`tools/gen_sine_table.py` generates the oscillator's waveform by running a
-**first-order delta-sigma modulator** over a quarter cycle of a sine. The
-result is 2048 bits — 64 words — stored LSB-first.
-
-A full cycle is therefore 8192 bits, and the base frequency is
-`fs / 8192` = **61.04 Hz**. A frequency of `f` Hz is a phase increment of
-`f × 2³² / fs` per sample.
-
-The quarter table is mirrored and inverted to make the full cycle:
+The instrument is three sine voices with FM (src/synth.c), and this is the
+part a listener actually hears.  It is worth being precise about the chain,
+because the first version of it was wrong in a way that was invisible in the
+code and obvious in the ear.
 
 ```
-Q[0..2047]        rising
-mirror(Q)         falling
-~Q                rising, inverted
-~mirror(Q)        falling, inverted
+phase accumulator ─▶ amplitude sine table (Q15, 1024 entries)
+                  ─▶ phase modulation (FM, ratio 1..4, index 0..4 cycles)
+                  ─▶ amplitude envelope (slow / pluck / pad presets)
+                  ─▶ sum of the three voices
+                  ─▶ second-order delta-sigma modulator  ─▶ 1 bit at 500 kHz
 ```
 
-The interesting failure mode is a **click** at the three joins, where the
-density of the stream steps discontinuously. The generator measures that
-discontinuity and fails the build if it exceeds 2 % of full scale. It also
-verifies that the reconstructed waveform is a *pure* sine: the harmonics
-must sit below 5 % of the fundamental.
+`tools/gen_sine_amp.py` generates the sine as **signed 16-bit amplitudes**,
+not as a bit stream.  The 1-bit stream is made at the output rate by a
+second-order error-feedback modulator (`src/dsp/dac.c`), whose noise transfer
+function is `(1 - z⁻¹)²`: 12 dB per octave of noise shaping, with the audio
+band clean and the noise pushed towards Nyquist.
 
-Regenerate with:
+**Why not store the sine as a 1-bit table?** That is what the first version
+did: an 8192-bit delta-sigma waveform, replayed faster or slower to set the
+pitch.  It looks elegant — the oscillator stays in the bit domain — but the
+noise shaping inside that table was designed for 61.04 Hz.  Reading the table
+4× or 7× faster scales the *whole spectrum*, including the shaped noise, and
+aliases it straight back into the audio band.  Measured on the old path, a
+single voice had a signal-to-noise ratio of **+4 dB**, and the three-voice
+mix **-1 dB**: white noise with a tone buried in it.  It was indistinguishable
+from an FM patch that had gone wrong, which is how it got reported.
+
+Re-measured with the same instrumentation, the new path gives **26 dB** SNR
+through an ideal 20 kHz reconstruction filter (fundamental: 99.9 % of the
+power), and the 400 Hz–3.2 kHz octave bands sit 60 dB below the fundamental.
+Through the two-pole 16 kHz model in `tools/analyse_stream.py` the figure is
+15 dB, with everything left over above 6 kHz where the shaping puts it.  A
+steeper reconstruction filter buys the rest; the output stage in
+[docs/HARDWARE.md](docs/HARDWARE.md#the-output-stage) uses two poles at
+8–10 kHz for exactly that reason.
+
+The modulator's input is scaled by the number of sounding voices, so one note
+runs at half of full scale and a three-note chord at three quarters, and the
+loop is guaranteed to see at most 0.75 of full scale — the deepest it stays
+stable at.  Silence is the 1-bit zero, `0x55555555`, with the loop reset, so
+a gap between phrases carries no modulator noise at all.
+
+Regenerate the amplitude table with:
 
 ```sh
-python3 tools/gen_sine_table.py
+python3 tools/gen_sine_amp.py
 ```
 
-### The mixer is bit-stealing
+### The bit-domain sine table is still there
+
+`tools/gen_sine_table.py` generates an 8192-bit delta-sigma waveform and
+`src/dsp/sine_table.c` still holds it.  Nothing in the firmware's audio path
+uses it any more, but `tools/render_host` and `tools/render_synth` do: they
+are the bench for the bit-domain experiments (FM, majority/comb shaping, the
+waveguide), and the table is what those experiments were built on.
+
+### The slot mixer is bit-stealing (experimental)
+
+> **Not in the playback path.** The synth does not use this mixer:
+> stealing slots costs each voice most of its bits, and the aliasing that
+> the rotation spreads out is still noise. It is kept for the bit-domain
+> experiments (`tools/render_host`, `tools/render_synth`) and is still
+> covered by the test suite.
 
 Each output word has 32 slots. Each voice owns a disjoint set of them, and
 the masks rotate right by one bit every word.
@@ -149,6 +196,9 @@ are spread evenly through the word. Clumped bits would reconstruct as a
 low-frequency burst rather than as a steady partial.
 
 ### The sampler resamples in three tiers
+
+> **Bench only.** The firmware's audio path does not run the sampler; it is
+> used by the bench renderers and covered by the tests.
 
 Reading a captured bit stream at an arbitrary rate is the subtle part. Three
 quality tiers are available:
@@ -236,8 +286,11 @@ cmake --build tests/build -j
 
 The suite covers the bit primitives, the sine table (joins and harmonic
 purity), the mixer (disjointness, rotation, level-to-slot mapping), the
-resampler (density preservation in all three tiers) and the FM voice
-(sidebands must appear at `fc ± n·fm`).
+resampler (density preservation in all three tiers), the FM voice (sidebands
+must appear at `fc ± n·fm`), the 1-bit DAC (DC and tone transfer, stability
+at full drive) and the synth voices' pitch (the note's fundamental must
+dominate the reconstructed word stream, so a regression to noise fails the
+build rather than the gig).
 
 ### Host renderer
 
@@ -253,6 +306,60 @@ exists.
 The output is 16-bit mono at 44.1 kHz, decimated from the 500 kHz bit stream
 by the same boxcar the analog output stage performs.
 
+### Synth audition
+
+`render_host` renders one tone; `render_synth` walks the *instrument* through
+its own features — the bare carrier, FM at two ratios, the two bit-domain
+shapers, a short phrase, and a low note — so each one can be heard in
+isolation.
+
+```sh
+./tests/build/render_synth --out synth.wav --raw bitstream.bin
+pw-play synth.wav      # or: aplay -D plughw:0,0 synth.wav
+```
+
+Two files come out:
+
+* `synth.wav` — the bit stream through the modelled output stage: two RC
+  poles at 18 kHz plus a 40 kHz pole and a ~16 Hz DC block, sampled at
+  44.1 kHz with a fractional 11.3379:1 step. The fractional step matters:
+  an integer 11:1 ratio stretches time by 3 % and puts everything about a
+  semitone and a half flat.
+* `bitstream.bin` — one bit per 2 µs, LSB first, 500 000 bits per second.
+  This is byte-for-byte what the playback pin shifts out, so it can be scoped, replayed,
+  or fed to a logic analyser without the board connected.
+
+Note on the shapers: `MAJORITY` is a gentle low-pass that softens the table
+edges. `COMB` is `out = in ^ in[n-D]`, which for a 1-bit square wave behaves
+as an edge extractor — the fundamental largely cancels and the result sits an
+octave above the note with a bright, thin character. That is the effect, not
+a bug.
+
+### Measuring the stream
+
+The SNR figures quoted above come from the raw bit stream, not from a WAV
+that a decoder has already filtered. `dump_bits` writes one byte per bit at
+the 500 kHz rate; `analyse_stream.py` reconstructs it and reports how much of
+the power is in the note and where the rest sits:
+
+```sh
+./tests/build/dump_bits 400000 synth.bits
+python3 tools/analyse_stream.py synth.bits
+```
+
+The output on the shipped arrangement, on this machine:
+
+```
+  ideal 20 kHz       f0= 260.0 Hz  fundamental   -0.0 dB  SNR  +26.3 dB
+  2-pole RC 16k      f0= 260.0 Hz  fundamental   -0.1 dB  SNR  +15.2 dB
+```
+
+The `ideal` row is the ceiling with a 20 kHz reconstruction filter; the `rc`
+row models the two-pole 16 kHz stage in `docs/HARDWARE.md` and is lower only
+because the shaped noise above 6 kHz is still in band for that filter. That
+is the argument for two poles at 8–10 kHz, or three at 12 kHz, if you want
+the higher number through real hardware.
+
 ---
 
 ## Wiring
@@ -263,13 +370,24 @@ The default pin assignment:
 |---|---|
 | GP0 | capture input (flip-flop Q) |
 | GP1 | flip-flop clock (PIO side-set) |
-| GP2 | playback output |
+| GP15 (pin 20) | playback output — default; the piezo makes it audible bare |
+| GP2 | playback output when built with `-DPION1_PLAYBACK_PIN=2` |
 | GP4/GP5 | UART console fallback |
+
+The playback pin is a build-time choice (`src/pinout.h`). The default is
+GP15, the piezo pin, because a passive piezo is a capacitor and the 1-bit
+stream is audible straight off it — the quickest way to hear the synth
+without the analog stage. Use `-DPION1_PLAYBACK_PIN=2` for the documented
+output pin.
+
+If you drive the piezo directly, **put 1 kΩ in series** with it: a 10 nF
+piezo at the 500 kHz bit rate would otherwise exceed the pad's current
+rating. Details in [docs/HARDWARE.md](docs/HARDWARE.md#the-synth-on-the-piezo-pin).
 
 A minimal input stage needs a comparator (LM311, or an LM393 for single
 supply), a 74HC74 flip-flop, and a feedback resistor to the summing node.
-A minimal output stage needs an RC reconstruction filter followed by an
-op-amp stage to bring the signal up to line level.
+A minimal output stage needs a two-pole RC reconstruction filter, a DC
+block, and an op-amp stage to bring the signal up to line level.
 
 Full details, including the timing budget and a bill of materials, are in
 [docs/HARDWARE.md](docs/HARDWARE.md).
@@ -304,23 +422,85 @@ and RAM-only iteration.
 
 ---
 
+## Playing notes
+
+The firmware boots as a synth: it makes no sound until a note event arrives.
+There is no sequencer and no note table in flash — the board is an
+instrument, and the only note source is the MIDI input.
+
+MIDI is decoded on the same USB CDC port as the console, so no driver or
+ALSA sequencer is needed. Only pitch is decoded for now; velocity and CC
+other than all-notes-off are dropped.
+
+```sh
+# C major arpeggio (the default), 0.6 s per note
+python3 tools/midi/send_notes.py /dev/ttyACM0 --notes 60,62,64,65,67,69,71,72 --hold 0.6
+# the same phrase an octave lower
+python3 tools/midi/send_notes.py /dev/ttyACM0 --notes 48,50,52,53,55,57,59,60 --hold 0.6
+# a chord
+python3 tools/midi/send_notes.py /dev/ttyACM0 --chord 48,55,60 --hold 1.5
+```
+
+The player puts the port in raw mode first. That matters: with the tty's
+default `ECHO` on, the kernel echoes the firmware's own output back into the
+RP2040, which then parses the letters in its banner (`fm`, `envelope`,
+`mute`) as console keys — a self-sustaining flood. Any serial monitor does
+this for you; a raw `cat`/`open()` does not.
+
+The console accepts `m` (mute/unmute), `+`/`-` (master level), `f` (FM index,
+cycles 0 → 0.12 → 0.25 → 0.35 → 0.50 → 0.75 → 1.00), `r` (FM ratio 1:1 … 4:1),
+`e` (envelope: slow → pluck → pad), `o`/`4` (transpose at note start), `t`/`g`/`l`
+(test tones), `v` (verify the output pad), `h` (banner) and `q` (quit).
+There is no buzzer driver: GP15 belongs to the playback PIO state machine,
+and `b`/`p` only print a reminder.
+
+The default voice is FM at ratio 1 with an index of 0.35 cycles and the
+**slow** envelope: a 250 ms attack and a ~1.5 s release.  `pluck` restores
+the old 1 ms / 30 ms shape, and `pad` gives 840 ms / 3 s.
+
+A silent board is ambiguous — no note held looks the same as a dead pin —
+so the banner prints the playback ring address and whether the pad is owned
+by PIO, and `v` samples the pad back through the GPIO input path. In a 1-bit
+stream the instantaneous density of ones *is* the waveform, so the console
+prints twenty 32.8 ms windows of popcount spread: every window flat at 0 or
+100 % means the firmware side is stuck, while windows swinging around 50 %
+mean the pin is carrying audio and the fault is downstream (transducer,
+wiring, series resistor).
+
+The output can also be auditioned without the analog front end: the same
+voice bank runs on the host and renders a WAV.
+
+```sh
+./tests/build/render_notes --notes 48,50,52,53,55,57,59,60 \
+        --fm-index 0.35 --fm-ratio 1 --env slow --out phrase.wav
+```
+
+The host renderer uses exactly the DSP code the firmware runs, so the pitch,
+the FM sidebands and the envelope are the ones the board produces.  A phrase
+renders in well under a second on the Pi 400, which leaves the audio core
+ample margin for its 64 µs word deadline.
+
 ## Status
 
-This is an early release. The signal chain is complete and verified by the
+This is an early release. The playback chain is complete and verified by the
 host test suite, but the following are still open:
 
 * The console speaks USB CDC and greets you whenever you attach, but its UI
   is still a few keystrokes rather than a real interface.
+* The bit-domain voices (`V_OSC`, `V_SAMP`, `V_WG`) and their mixer are kept
+  for the bench renderers and the tests; the firmware itself renders only the
+  FM synth bank.
 * The waveguide voice is implemented but has not been tuned.
 * The analog front end has not been built and measured on real hardware;
   the timing in `docs/HARDWARE.md` is calculated, not verified.
 * The capture ring is written but the sampler does not yet track the DMA
-  write position, so it reads the whole ring rather than the newest audio.
+  write position, so the bench sampler reads the whole ring rather than the
+  newest audio. The synth path does not read the capture ring.
 
-The parts that *are* finished — the sine table, the mixer, the resampler and
-the FM voice — are the parts that are hardest to get right, and they are
-covered by tests that check the actual signal rather than just the code
-paths.
+The parts that *are* finished — the output-rate DAC, the synth bank, the sine
+table, the mixer, the resampler and the FM voice — are the parts that are
+hardest to get right, and they are covered by tests that check the actual
+signal rather than just the code paths.
 
 ---
 

@@ -13,8 +13,13 @@ that are set, measured over a window.
 
 This has one immediate consequence: **you cannot change the level without
 changing the timing or the width of the window over which it is measured.**
-A "gain" control has to be implemented as something else — in PION/1 it is
-implemented as the number of slots a voice owns.
+A "gain" control has to be implemented as something else — in PION/1's bench
+mixer it is the number of slots a voice owns.
+
+The shipped output stage takes the other way out, described below: it keeps
+the *oscillator* in the amplitude domain and makes the bit only at the
+output rate. Density is still the only thing the pin carries; it is just not
+the only representation inside the chip.
 
 ## Averaging is filtering
 
@@ -40,9 +45,9 @@ multiple: 440, 1320, 2200, 3080... all of which are below Nyquist, so they
 survive. But the *bit* stream's discontinuities also generate energy at
 frequencies above Nyquist, which fold back down.
 
-Rotating the mixer masks every word is the standard mitigation: it moves
-the aliasing energy around in time so it smears into noise instead of
-landing on a pitch.
+In the bench mixer, rotating the masks every word is the standard
+mitigation: it moves the aliasing energy around in time so it smears into
+noise instead of landing on a pitch.
 
 ## Clicking is a density discontinuity
 
@@ -72,6 +77,46 @@ If you ever find yourself wanting to control the level of a 1-bit signal,
 this loop is the answer: it moves the error into the *timing* of the bits
 rather than their value.
 
+## The escape hatch: amplitude until the last bit
+
+A 1-bit waveform is not a wavetable you can pitch-shift. If you store a
+delta-sigma sine and read it faster, the *whole* spectrum scales: the
+shaped noise that was safely above the audio band moves up with the pitch
+and the part that was already near Nyquist aliases straight back down into
+the band. PION/1's first oscillator did exactly that. A single voice
+measured +4 dB SNR; the three-voice mix measured −1 dB. It sounded like
+noise with a note somewhere inside it.
+
+So the shipped path keeps the sine as **amplitude** (Q15) and the envelope
+as amplitude, sums the voices in that domain, and makes the one bit at the
+very last stage, once per output bit, with a second-order error-feedback
+modulator:
+
+```
+v  = x + 2·e1 − e2
+q  = sign(v)
+e1 = v − q
+e2 = previous e1
+```
+
+Two things follow from doing it at the output rate rather than at a stored
+waveform's rate:
+
+* the noise transfer function `(1 − z⁻¹)²` is fixed relative to the
+  *output* rate, so it stays above the audio band at every pitch;
+* silence can be exact. When no voice is sounding the modulator is reset
+  and the word is `0x55555555`, the 1-bit zero, so a gap carries no shaped
+  noise at all.
+
+The price is stability: a second-order loop is only conditionally stable,
+so the input is clamped to 0.75 of full scale and the voice sum is scaled
+to keep the loudest chord inside that.
+
+The first-order count loop above is still the right tool when the input
+*is* already a bit stream — resampling a captured signal, for instance.
+The second-order amplitude loop is the right tool when you own the
+waveform. They are the same idea applied at two different points.
+
 ## Beware the overflow
 
 The FM path in this project was wrong for a while because the modulation
@@ -95,10 +140,12 @@ The tests in `tests/test_dsp.c` therefore measure things:
 * the density of the output must match the density of the input;
 * the harmonics of the sine table must be below 5 % of the fundamental;
 * the FM sidebands must appear at exactly `fc ± n·fm`;
-* the mixer masks must stay disjoint and must actually rotate.
+* the mixer masks must stay disjoint and must actually rotate;
+* the 1-bit DAC must transfer DC and a tone, and stay stable at full drive;
+* a synth note's fundamental must dominate its reconstructed word stream.
 
-Those four checks catch most of the bugs that a "does it compile" check
-would miss.
+Those checks catch most of the bugs that a "does it compile" check would
+miss. The suite currently runs 75 of them.
 
 ## Keep the DSP free of the SDK
 
@@ -107,5 +154,5 @@ signal chain be compiled and tested on the host machine, and it is the
 single highest-value structural decision in the project.
 
 If you add a `#include "pico/stdlib.h"` to a file in `src/dsp/`, you lose
-the ability to run 55 assertions against the actual signal in under a
+the ability to run 75 assertions against the actual signal in under a
 second. Please don't.
