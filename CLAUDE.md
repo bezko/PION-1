@@ -41,22 +41,34 @@ and are authoritative; this file only adds what they leave out.
   `dump_bits` each list their own sources), and to
   `app/pion1_studio/CMakeLists.txt` if the Studio preview needs it.
 - **The firmware path vs the bench path.** Firmware: MIDI → `synth.c`
-  (3 FM voices, Q15 `sine_amp` table, envelopes) → `fdn.c` morphing filter
+  (3 FM voices, Q15 `sine_amp` table; each voice's oscillator → its own
+  `fdn.c` morphing filter with key-tracked taps → its amp envelope)
   → `dac.c` second-order modulator → playback ring. Bench only:
   `voices.c`, `mixer.c`, `resample.c`, `sine_table.c` (the legacy 1-bit
   table) — exercised by `render_host`/`render_synth` and the tests.
-  `resample.c` is also used by `render_notes` and Studio to decimate the
-  500 kHz stream to an audio rate.
+  `resample.c` is also used by `render_notes` to decimate the 500 kHz
+  stream to an audio rate. Studio has its own, more accurate output
+  stage (`app/pion1_studio/src/analog.c`: Kaiser decimator plus the
+  output circuit) and no longer uses it.
 - **Cross-core parameters.** Core 0 edits the inactive bank in
   `src/params.c` and publishes it with one atomic store of the bank index;
   core 1 reads the live bank without copying. Keep that single-writer
   double-bank contract when adding parameters.
+- **Parameters by number.** Every synth/filter setting has a
+  `PION1_PARAM_*` number (`src/synth.h`, set/get in `src/synth.c`). The
+  numbers are the SysEx wire protocol (`F0 7D 01 02 ...`, decoded in
+  `src/midi.c`, applied on core 1 in `src/main.c`): append, never
+  renumber. A new setting needs its number, both `param_set` and
+  `param_get` arms (the round-trip test checks they agree), and a binding
+  in Studio's `gui.cpp`. Defaults must stay bit-identical: new DSP
+  features are neutral until a parameter moves.
 - **PION/1 Studio (`app/pion1_studio/`)** is a separate CMake project
   (FLTK + SDL2, C/C++) that links the same `synth.c` + `fdn.c` for local
-  preview. Its `model.c` mirrors the firmware console parameters and
-  `transport.c` drives a board by sending console keys and raw MIDI over
-  the CDC port — so a new console parameter or key usually needs a matching
-  change in `src/main.c`/`src/params.c` and in the Studio model/transport.
+  preview. Its model is master, mute and the `PION1_PARAM_*` array;
+  `transport.c` sends changed parameters as SysEx, notes as raw MIDI, and
+  master/mute as console keys over the CDC port. Studio builds with MSVC,
+  so shared code it compiles must avoid GCC-only builtins (`midi.c`'s
+  atomics are why the SysEx encoder is inline in `midi.h`).
   See `app/pion1_studio/README.md` for per-OS build scripts.
 
 ## Further reading

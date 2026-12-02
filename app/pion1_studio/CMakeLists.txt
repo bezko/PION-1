@@ -79,6 +79,7 @@ set(APP_SOURCES
     src/gui.cpp
     src/model.c
     src/audio.c
+    src/analog.c
     src/transport.c
 )
 

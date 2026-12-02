@@ -2,31 +2,39 @@
 
 #include "model.h"
 
-void pion1_model_defaults(Pion1Model *m)
+void pion1_model_firmware(Pion1Model *m)
 {
-    m->master = 65535;
-    m->fm_index_q8 = 90;         /* 0.35 cycles, the firmware default */
-    m->fm_ratio = 1;
-    m->env_preset = 0;           /* slow */
-    m->transpose = 0;
-    m->synth_on = 1;
+    static pion1_synth_t fresh;
+    uint32_t id;
 
-    m->fdn_wet = 0;              /* armed but neutral */
-    m->fdn_morph = 0;
-    m->fdn_lfo_depth = 0;
-    m->fdn_env_fade = 0;
+    pion1_synth_init(&fresh);
+    m->master = 65535u;
+    m->synth_on = 1u;
+    for (id = 0; id < PION1_PARAM_COUNT; id++) {
+        m->param[id] = pion1_synth_param_get(&fresh, id);
+    }
 }
 
-void pion1_model_apply(Pion1Synth *s, const Pion1Model *m)
+void pion1_model_defaults(Pion1Model *m)
 {
+    uint32_t i;
+
+    pion1_model_firmware(m);
+    m->param[PION1_PARAM_FDN_WET] = 65536;
+    for (i = 0; i < 8u; i++) {
+        m->param[PION1_PARAM_FDN_TAP_VOL + i] = 0;
+    }
+}
+
+void pion1_model_apply(Pion1Synth *s, const Pion1Model *oldm,
+                       const Pion1Model *m)
+{
+    uint32_t id;
+
     pion1_synth_set_enabled(s, (int)m->synth_on);
-    pion1_synth_set_transpose(s, m->transpose);
-    pion1_synth_set_fm(s, m->fm_ratio, m->fm_index_q8);
-    pion1_synth_set_env_preset(s, m->env_preset);
-    pion1_fdn_set_wet(&s->fdn, m->fdn_wet);
-    pion1_fdn_set_morph(&s->fdn, m->fdn_morph);
-    pion1_fdn_set_lfo(&s->fdn, PION1_MODEL_FDN_LFO_INC, m->fdn_lfo_depth);
-    pion1_fdn_set_env_preset(&s->fdn,
-                             m->fdn_env_fade ? PION1_FDN_ENV_FADE
-                                             : PION1_FDN_ENV_STATIC);
+    for (id = 0; id < PION1_PARAM_COUNT; id++) {
+        if (!oldm || oldm->param[id] != m->param[id]) {
+            (void)pion1_synth_param_set(s, id, m->param[id]);
+        }
+    }
 }

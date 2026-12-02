@@ -276,7 +276,15 @@ static void core1_main(void)
                 case PION1_MIDI_NOTE_OFF:
                     pion1_synth_note_off(&g_synth, ev.pitch);
                     break;
-                default:
+                case PION1_MIDI_PARAM:
+                    /* A SysEx parameter from the editor.  Applied here,
+                     * between words, like every other bank change.  A
+                     * console key for the same setting overrides it the
+                     * next time that key is pressed. */
+                    (void)pion1_synth_param_set(&g_synth, ev.param,
+                                                ev.value);
+                    break;
+                case PION1_MIDI_ALL_OFF:
                     pion1_synth_all_notes_off(&g_synth);
                     break;
                 }
@@ -387,27 +395,32 @@ static void core1_main(void)
             }
 
             /*
-             * The morphing filter's console settings, applied the same
-             * way: on the core that owns the network, one word at a time.
+             * The morphing filters' console settings, applied the same
+             * way: on the core that owns the networks, one word at a
+             * time.  By parameter number, so every voice's filter gets
+             * the change.
              */
             if (g_fdn_morph != fdn_morph_applied) {
                 fdn_morph_applied = g_fdn_morph;
-                pion1_fdn_set_morph(&g_synth.fdn, fdn_morph_applied);
+                (void)pion1_synth_param_set(&g_synth, PION1_PARAM_FDN_MORPH,
+                                            (int32_t)fdn_morph_applied);
             }
             if (g_fdn_wet != fdn_wet_applied) {
                 fdn_wet_applied = g_fdn_wet;
-                pion1_fdn_set_wet(&g_synth.fdn, fdn_wet_applied);
+                (void)pion1_synth_param_set(&g_synth, PION1_PARAM_FDN_WET,
+                                            (int32_t)fdn_wet_applied);
             }
             if (g_fdn_lfo_depth != fdn_lfo_applied) {
                 fdn_lfo_applied = g_fdn_lfo_depth;
-                pion1_fdn_set_lfo(&g_synth.fdn, PION1_FDN_LFO_INC,
-                                  fdn_lfo_applied);
+                (void)pion1_synth_param_set(&g_synth, PION1_PARAM_FDN_LFO_RATE,
+                                            (int32_t)PION1_FDN_LFO_INC);
+                (void)pion1_synth_param_set(&g_synth, PION1_PARAM_FDN_LFO_DEPTH,
+                                            (int32_t)fdn_lfo_applied);
             }
             if (g_fdn_env_fade != fdn_env_applied) {
                 fdn_env_applied = g_fdn_env_fade;
-                pion1_fdn_set_env_preset(
-                    &g_synth.fdn, fdn_env_applied ? PION1_FDN_ENV_FADE
-                                                  : PION1_FDN_ENV_STATIC);
+                (void)pion1_synth_param_set(&g_synth, PION1_PARAM_FDN_TAP_FADE,
+                                            fdn_env_applied ? 1 : 0);
             }
 
             pion1_synth_set_enabled(&g_synth, p[PION1_P_SYNTH_ON] != 0u);
@@ -516,7 +529,8 @@ static void announce(void)
            gpio_get_function(PION1_PIN_PLAYBACK_OUT) ==
                GPIO_FUNC_PIO0 ? "PIO" : "NOT PIO");
     printf("midi: note on/off on this port (0x90/0x80), pitch only; "
-           "no velocity; CC 120/123 = all notes off\n");
+           "no velocity; CC 120/123 = all notes off; "
+           "sysex F0 7D 01 02 = set parameter (PION/1 Studio)\n");
     /*
      * The playback ring address, because the DMA's ring wrap is an address
      * mask: a ring that is not 2048-byte aligned silently plays whatever is

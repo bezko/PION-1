@@ -13,7 +13,8 @@ static volatile uint32_t g_dropped;   /* written by the producer only */
 
 #define PION1_MIDI_RING_MASK (PION1_MIDI_RING_WORDS - 1u)
 
-static void ring_push(uint8_t pitch, uint8_t kind)
+static void ring_push_event(uint8_t pitch, uint8_t kind, uint16_t param,
+                            int32_t value)
 {
     uint32_t head = g_head;
     uint32_t tail = __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE);
@@ -27,9 +28,16 @@ static void ring_push(uint8_t pitch, uint8_t kind)
 
     g_ring[head & PION1_MIDI_RING_MASK].pitch = pitch;
     g_ring[head & PION1_MIDI_RING_MASK].kind = kind;
+    g_ring[head & PION1_MIDI_RING_MASK].param = param;
+    g_ring[head & PION1_MIDI_RING_MASK].value = value;
 
     /* Publish the event only after its fields are written. */
     __atomic_store_n(&g_head, head + 1u, __ATOMIC_RELEASE);
+}
+
+static void ring_push(uint8_t pitch, uint8_t kind)
+{
+    ring_push_event(pitch, kind, 0u, 0);
 }
 
 int pion1_midi_pop(pion1_midi_event_t *out)
@@ -72,6 +80,27 @@ void pion1_midi_init(pion1_midi_parser_t *p)
     p->data[1] = 0u;
     p->running = 0u;
     p->allow_running = 0u;   /* console-safe default: see midi.h */
+    p->sx_len = 0u;
+}
+
+/*
+ * End of a sysex block: queue it if it is a well-formed PION/1 set-param
+ * message, ignore it otherwise.  Returns 1 if an event was queued.
+ */
+static int decode_sysex(const pion1_midi_parser_t *p)
+{
+    const uint8_t *d = p->sx;
+    uint32_t v;
+
+    if (p->sx_len != PION1_SYSEX_PARAM_LEN || d[0] != PION1_SYSEX_MFR ||
+        d[1] != PION1_SYSEX_PRODUCT || d[2] != PION1_SYSEX_SET_PARAM) {
+        return 0;
+    }
+    v = ((uint32_t)d[5] << 28) | ((uint32_t)d[6] << 21) |
+        ((uint32_t)d[7] << 14) | ((uint32_t)d[8] << 7) | (uint32_t)d[9];
+    ring_push_event(0u, PION1_MIDI_PARAM,
+                    (uint16_t)(((uint32_t)d[3] << 7) | d[4]), (int32_t)v);
+    return 1;
 }
 
 void pion1_midi_enable_running_status(pion1_midi_parser_t *p, int enable)
@@ -163,6 +192,14 @@ int pion1_midi_feed(pion1_midi_parser_t *p, uint8_t byte)
      * count; all of them clear running status.  Only sysex (0xF0) is
      * open-ended and skipped until end-of-exclusive. */
     if (byte >= 0xF0u) {
+        int queued = 0;
+
+        /* EOX closing a sysex block: decode it before the state resets.
+         * A sysex cut short by any other status is dropped. */
+        if (byte == 0xF7u && p->status == 0xF0u) {
+            queued = decode_sysex(p);
+        }
+        p->sx_len = 0u;
         p->running = 0u;
         p->have = 0u;
         p->data[0] = 0u;
@@ -187,12 +224,14 @@ int pion1_midi_feed(pion1_midi_parser_t *p, uint8_t byte)
             p->need = 0u;
             break;
         }
-        return 1;
+        return queued ? 2 : 1;
     }
 
     if (byte & 0x80u) {
         /* A channel status byte starts a new message and becomes the
-         * running status.  (0xF0.. was handled above.) */
+         * running status.  (0xF0.. was handled above.)  It also aborts
+         * an unterminated sysex. */
+        p->sx_len = 0u;
         p->status = byte;
         p->running = byte;
         p->need = channel_need(byte);
@@ -207,6 +246,14 @@ int pion1_midi_feed(pion1_midi_parser_t *p, uint8_t byte)
     /* Inside a sysex block: every data byte belongs to it, not to the
      * console.  The block ends at the 0xF7 handled above. */
     if (p->status == 0xF0u) {
+        /* Keep the first bytes for decode_sysex(); keep counting past
+         * the buffer so an over-long block is recognised and ignored. */
+        if (p->sx_len < PION1_SYSEX_PARAM_LEN) {
+            p->sx[p->sx_len] = byte;
+        }
+        if (p->sx_len < 255u) {
+            p->sx_len++;
+        }
         return 1;
     }
 

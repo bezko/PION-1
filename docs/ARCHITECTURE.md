@@ -185,6 +185,36 @@ release are voice settings latched at note start; the presets are slow
 release, and an attack still in progress is cut short so a key released
 mid-ramp never finishes it.
 
+All three envelopes (amplitude, FM, morph) are ADSRs. After the attack, a
+held note decays from full scale towards a sustain level: the distance
+above the sustain falls like a release (`decay_words` is its −60 dB time),
+so the level settles exactly on the sustain and the release then starts
+from there. The default sustain is full scale, which makes the decay a
+no-op and keeps the presets' sound bit-identical.
+
+The editor can set attack and release directly instead (in words; release
+is the time to fall 60 dB). Every editor-set exponential stage (the
+amplitude release, and the decay and release of all three envelopes)
+falls by `k = 2^32 · (1 − 10^(−3/words))` of its remaining distance per
+word, computed in integers at setting time because the firmware has no
+floating point. The level carries 15 fraction bits below its 16-bit
+value, and the per-word product is the high word of a 32 × 32 multiply
+built from 16-bit pieces (`src/dsp/env.h`), so the audio core never calls
+a 64-bit helper. Both matter for long stages: with a 16-bit level and a
+16.16 multiplier, a 3 s decay rounds its step to zero below −18 dB and
+turns into a straight line (an audible second, faster decay), and the
+multiplier alone is up to 30 % off at 20 s. The presets keep their
+original arithmetic, so the default sound is unchanged.
+
+Each voice also has an **FM envelope** with its own ADSR times. It
+scales the FM index by `1 − amount · (1 − env)`, recomputed once per word
+and only while it moves; at amount 0 (the default) the index is constant
+and the output is bit-identical to the bank without it.
+
+Every setting is addressable by number through `pion1_synth_param_set()`
+(`PION1_PARAM_*` in `synth.h`). The board's SysEx handler and PION/1
+Studio's preview both go through it, so they cannot disagree about units.
+
 >When no voice is sounding for a whole word, `pion1_synth_tick()` returns
 `0x55555555`, the 1-bit zero, and the modulator loop is reset — so silence
 is silent rather than shaped noise. Muting returns the same word rather
@@ -192,10 +222,18 @@ than 0, which in this density domain is full negative DC.
 
 ### The morphing filter (fdn.c)
 
-Every word, after the voice sum, the mix's mean feeds an eight-line
-feedback delay network (`src/dsp/fdn.c`): 32-word lines read through
-fractional taps and cross-coupled by a signed 8x8 matrix, whose output is
-folded back into the next word's bits as a constant. Taps of 32, 29, 23,
+Each voice has its own eight-line feedback delay network
+(`src/dsp/fdn.c`). Every word, the mean of the voice's raw oscillator
+(before its amplitude envelope) feeds its network: 32-word lines read
+through fractional taps and cross-coupled by a signed 8x8 matrix. The
+network's output is added to the voice's oscillator in the next word, as
+a constant across its bits, and the voice's amplitude envelope scales the
+two together, so the VCA comes after the filter. When the envelope ends,
+the voice is silent filter and all. A silent voice's network does not
+run, and it is cleared when the voice starts its next note (a retrigger
+of a sounding voice keeps its ringing). The settings are shared: a
+filter parameter is applied to all three networks, which differ only in
+state (lines, envelopes) and in their tracked taps. Taps of 32, 29, 23,
 19, 17, 13, 11 and 7 words put inharmonic resonances from ~488 Hz to
 ~2.2 kHz, and the matrix morphs between two endpoints — diagonal
 (eight independent resonators) and scaled-Hadamard (one diffuse ringing
@@ -212,10 +250,31 @@ contraction too. The reinjection product truncates toward zero — an
 arithmetic shift floors negatives toward −∞ and a ringing line settling
 from below would stick at −1 instead of reaching the exact 1-bit zero.
 
-The network costs ~300–400 cycles per word (~4 % of the audio core),
-512 bytes of state, and is armed-but-neutral by default (wet 0, static
-envelopes), so the synth's default sound is unchanged until the console
-turns it up.
+A **morph envelope** adds a signed amount to the morph position (on top
+of the manual position and the LFO). Each voice's network has its own: the
+voice's note on opens it and its note off releases it. Like the LFO it is
+sampled by the relerp, every 16th word.
+
+**Keyboard tracking** (0–100 %, default 0) scales every tap delay of a
+voice's network by 2^(−(note − 60)/12 · tracking), with the note after
+transpose. At 100 % an octave up halves the delays, so the resonances
+follow the pitch. Lengthened taps clamp at the 32-word line. The factor is
+computed at note on, and again when tracking or a tap changes; it is never
+computed per word. The tap parameters read back the base delays. At 0 the
+taps are exactly as set.
+
+The output is `wet · Σ tap · envelope · volume`, with a signed volume per
+tap (unity by default). A **coefficient multiplier** (0–2.0, default 1.0)
+scales the live matrix after the A/B lerp, at relerp time; each scaled
+coefficient is clamped to the same −65535..+65536 range as the matrices,
+so the tick's overflow bounds still hold. At their defaults both are
+exact no-ops.
+
+Each network costs ~300–400 cycles per sounding voice per word (~4 % of
+the audio core each, so up to ~12 % with three voices) and 512 bytes of
+line state. The networks are armed-but-neutral by default (wet 0, static
+envelopes, no tracking), so the synth's default sound is unchanged until
+the console turns them up.
 
 ---
 

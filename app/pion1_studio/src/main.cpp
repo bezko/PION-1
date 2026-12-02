@@ -14,17 +14,17 @@
 static void usage(const char *argv0)
 {
     std::fprintf(stderr,
-        "usage: %s [--port /dev/ttyACM0] [--no-audio] [--hz 44100]\n"
+        "usage: %s [--port /dev/ttyACM0] [--no-audio] [--hz 48000]\n"
         "  --port P    also drive the board over its USB CDC console port\n"
         "  --no-audio  no local preview (GUI only)\n"
-        "  --hz N      preview sample rate (default 44100)\n",
+        "  --hz N      preview sample rate (default 48000)\n",
         argv0);
 }
 
 int main(int argc, char **argv)
 {
     const char *port = nullptr;
-    uint32_t hz = 44100;
+    uint32_t hz = 48000;
     bool want_audio = true;
     Pion1Link *link = nullptr;
     Pion1Audio *audio = nullptr;

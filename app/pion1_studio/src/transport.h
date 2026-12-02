@@ -10,16 +10,16 @@ extern "C" {
 #endif
 
 /*
- * Serial link to the board, over the existing USB CDC console port.
+ * Serial link to the board, over the USB CDC console port.
  *
- * There are two encodings, only the first of which the firmware accepts
- * today:
+ * Three kinds of traffic share the port, as the firmware expects:
  *
- *  - Console keys: the editor sends the same keys the console already
- *    implements (m, +, -, o, r, e, i, d, j, k, y, x).  Notes go out as
- *    raw MIDI.  This needs zero new firmware.
- *  - MIDI SysEx (scaffold): one packet carrying the full model, for a
- *    future firmware with a SysEx handler.  Nothing sends it yet.
+ *  - Notes as raw MIDI (0x90/0x80).
+ *  - Synth parameters as PION/1 SysEx, one message per parameter
+ *    (F0 7D 01 02 ..., see midi.h), carrying the exact value.  The board
+ *    applies it with the same pion1_synth_param_set() the preview uses.
+ *  - Master and mute as console keys ('+', '-', 'm'): on the board they
+ *    are console-bank settings, not synth parameters.
  */
 
 /* Opaque per-OS handle. */
@@ -36,14 +36,19 @@ int        pion1_link_write(Pion1Link *l, const void *buf, int n);
 /* Note event as raw MIDI (0x90/0x80). */
 int        pion1_link_note(Pion1Link *l, int pitch, int on);
 
-/* Compute the console-key burst that takes the board from `oldm` to
- * `newm`.  Returns the number of bytes in out. */
+/*
+ * Send what changed between `oldm` and `newm`: a SysEx message per
+ * changed parameter, console keys for master and mute.  oldm NULL sends
+ * every parameter (but not master/mute, which have no absolute key).
+ * Returns the number of bytes written, or -1 on a write error.
+ */
+int        pion1_link_send_changes(Pion1Link *l, const Pion1Model *oldm,
+                                   const Pion1Model *newm);
+
+/* The console-key burst for master and mute alone.  Returns its length. */
 size_t     pion1_keys_for_change(const Pion1Model *oldm,
                                  const Pion1Model *newm,
                                  char *out, size_t cap);
-
-/* Scaffold: the future one-packet SysEx encoding. */
-size_t     pion1_sysex_build(const Pion1Model *m, uint8_t *out, size_t cap);
 
 #ifdef __cplusplus
 }

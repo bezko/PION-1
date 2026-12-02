@@ -99,8 +99,33 @@ typedef struct {
     uint32_t lfo_increment;             /* phase step per word */
     uint32_t lfo_depth;                 /* 0..32768 excursion, Q15 scaled */
 
+    /* Morph envelope: opens on a note, closes when the last key is up,
+     * and adds `menv_amount * menv` to the morph position.  amount 0
+     * (the default) leaves the morph alone. */
+    uint32_t menv;                      /* 0..65536 */
+    uint32_t menv_attack;               /* words left in the attack */
+    uint32_t menv_attack_words;
+    uint32_t menv_attack_step;
+    uint32_t menv_release_words;
+    uint32_t menv_frac;                 /* 15 fraction bits below menv */
+    uint32_t menv_release_k;            /* fall per word, 0.32 (env.h) */
+    uint32_t menv_decay_words;
+    uint32_t menv_decay_k;              /* fall per word towards sustain */
+    uint32_t menv_sustain;              /* 0..65536 level while held */
+    uint32_t menv_gate;                 /* 1 while a key is held */
+    int32_t menv_amount;                /* -65535..65535 of the morph range */
+
     /* Wet/dry: the tick() return value is scaled by this. */
     uint32_t wet;                       /* 0..65536, 65536 = unity */
+
+    /* Output volume of each tap, signed Q15 (32768 = unity, the default):
+     * the output is sum(tap * envelope * volume) * wet. */
+    int32_t tap_vol[PION1_FDN_LINES];
+
+    /* Multiplier on the live (morphed) matrix, 16.16, 0..2.0; 65536, the
+     * default, leaves it exactly as lerped.  Each scaled coefficient is
+     * still clamped to -65535..+65536, the range tick() relies on. */
+    uint32_t coef_scale;
 
     /* Per-line one-stage tap-gain envelopes, signed Q15. */
     int32_t env_gain[PION1_FDN_LINES];  /* live gain */
@@ -126,8 +151,15 @@ void pion1_fdn_init(pion1_fdn_t *f);
  */
 void pion1_fdn_set_matrix(pion1_fdn_t *f, int which, const int32_t *rows);
 
+/* One matrix entry (`which` 0 = A, 1 = B), clamped like set_matrix. */
+void pion1_fdn_set_coef(pion1_fdn_t *f, int which, uint32_t row,
+                        uint32_t col, int32_t value);
+
 /* Set all tap positions at once, in Q8 words (256 = 1 word). */
 void pion1_fdn_set_taps(pion1_fdn_t *f, const uint32_t *taps_q8);
+
+/* Set one line's tap position, Q8 words, clamped to 256 .. 32 * 256. */
+void pion1_fdn_set_tap(pion1_fdn_t *f, uint32_t line, uint32_t tap_q8);
 
 /*
  * Set one line's tap-gain envelope: from `start` over `words` output
@@ -142,6 +174,13 @@ void pion1_fdn_set_env(pion1_fdn_t *f, uint32_t line, int32_t start,
 /* Restart every line's envelope from its stored start value.  The synth
  * calls this on note_on, so a note re-excites the filter. */
 void pion1_fdn_retrigger_envs(pion1_fdn_t *f);
+
+/*
+ * Empty the delay lines and close the morph envelope, keeping every
+ * setting: a voice's filter starting from silence, not from whatever its
+ * last note left in it.
+ */
+void pion1_fdn_clear_state(pion1_fdn_t *f);
 
 /* Apply an envelope preset to all lines (PION1_FDN_ENV_*). */
 void pion1_fdn_set_env_preset(pion1_fdn_t *f, uint32_t preset);
@@ -159,6 +198,36 @@ void pion1_fdn_set_lfo(pion1_fdn_t *f, uint32_t increment, uint32_t depth);
 
 /* Wet level, 0..65536 (65536 = exact unity). */
 void pion1_fdn_set_wet(pion1_fdn_t *f, uint32_t wet);
+
+/* Output volume of one tap, 16.16, -65536..65536 (-1.0..+1.0). */
+void pion1_fdn_set_tap_vol(pion1_fdn_t *f, uint32_t line, int32_t vol);
+
+/* Multiplier on every reinjection coefficient, 16.16, 0..131072. */
+void pion1_fdn_set_coef_scale(pion1_fdn_t *f, uint32_t scale);
+
+/*
+ * Morph envelope.  The attack is a linear ramp over `attack_words` (0 =
+ * instant); the release is exponential, falling `release_k` / 2^32 of
+ * the way per word (see pion1_env_fall_k() in synth.h, which the synth
+ * uses to fill it; 0xFFFFFFFF is instant).
+ * `amount` is signed: positive sweeps towards B, negative towards A.
+ * The words values are kept only so they can be read back.
+ */
+void pion1_fdn_set_morph_env(pion1_fdn_t *f, uint32_t attack_words,
+                             uint32_t attack_step, uint32_t release_words,
+                             uint32_t release_k, int32_t amount);
+
+/*
+ * Morph envelope decay and sustain: after the attack the envelope falls
+ * towards `sustain` (0..65536), `decay_k` / 2^32 of the way per word, and holds
+ * there until the gate closes.  The default, sustain 65536, holds at full
+ * and makes the decay a no-op.
+ */
+void pion1_fdn_set_morph_decay(pion1_fdn_t *f, uint32_t decay_words,
+                               uint32_t decay_k, uint32_t sustain);
+
+/* Open (1: restart the attack) or close (0: release) the morph envelope. */
+void pion1_fdn_morph_env_gate(pion1_fdn_t *f, int on);
 
 /*
  * Run the network for one output word.

@@ -22,13 +22,15 @@
       <li>Bit rate <b>500 000 /s</b></li>
       <li>Word rate <b>15 625 Hz</b></li>
       <li>Voices <b>3</b></li>
-      <li>Attack <b>1 ms</b></li>
-      <li>Decay <b>&asymp;1.1 s</b></li>
+      <li>Envelopes <b>ADSR</b></li>
+      <li>Filter <b>8-line FDN per voice</b></li>
     </ul>
 
     <nav>
       <a href="#about">About</a>
       <a href="#how">How it works</a>
+      <a href="#filter">Filter</a>
+      <a href="#studio">Studio</a>
       <a href="#build">Build</a>
       <a href="#status">Status</a>
       <a href="https://github.com/bezko/PION-1">Source</a>
@@ -41,10 +43,12 @@
 <section id="about">
   <h2><span class="idx">01</span> Everything is a bit</h2>
   <p class="lead">
-    PION/1 has no 16-bit samples and no 24-bit accumulators. Three sine
-    voices are summed in amplitude, a second-order modulator turns that sum
-    into one bit every 2&nbsp;µs, and the analog front end reconstructs the
-    waveform from nothing but the density of ones in that stream.
+    PION/1 has no 16-bit samples and no 24-bit accumulators. Three FM
+    voices, each through its own morphing delay-network filter and its own
+    amplitude envelope, are summed in amplitude; a second-order modulator
+    turns that sum into one bit every 2&nbsp;µs, and the analog front end
+    reconstructs the waveform from nothing but the density of ones in that
+    stream.
   </p>
   <p>
     The bit rate is exactly <strong>500 000 bits per second</strong> — one
@@ -149,8 +153,9 @@ e1 = v - q
 e2 = e1</code></pre>
   <p>
     The input is clamped to 0.75 of full scale — the deepest a second-order
-    loop stays stable at — and the voice sum is scaled by the number of
-    sounding voices to stay inside it.
+    loop stays stable at. The voice sum is attenuated by a power of two
+    only when what the sounding voices can actually reach, filters
+    included, would cross that limit.
   </p>
 
   <h3>The re-modulator</h3>
@@ -173,8 +178,79 @@ out  = (err &gt;= 0)</code></pre>
   </p>
 </section>
 
+<section id="filter">
+  <h2><span class="idx">03</span> One filter per voice</h2>
+  <p class="lead">
+    Every voice runs its own eight-line feedback delay network at the word
+    rate, between its oscillator and its amplitude envelope.
+  </p>
+  <pre data-label="voice"><code>FM oscillator ─▶ FDN filter (8 lines, matrix A ⇄ B) ─▶ ADSR (VCA) ─▶ Σ ─▶ 1-bit DAC</code></pre>
+  <div class="cards">
+    <div class="card">
+      <h3>A morphing matrix</h3>
+      <p>
+        Eight 32-word lines with fractional taps are cross-coupled by a
+        signed 8&times;8 matrix that morphs between two endpoints, A and B,
+        under a manual position, an LFO and a per-voice morph ADSR. A
+        coefficient multiplier (0–200&nbsp;%) scales the whole morphed
+        matrix; each tap has its own signed output volume.
+      </p>
+    </div>
+    <div class="card">
+      <h3>The VCA comes last</h3>
+      <p>
+        The voice's amplitude envelope scales the oscillator and its
+        filter together. When the envelope ends, the voice is silent filter
+        and all, and the output returns to the exact 1-bit zero. A new note
+        on a silent voice starts from empty lines.
+      </p>
+    </div>
+    <div class="card">
+      <h3>Keyboard tracking</h3>
+      <p>
+        Tracking (0–100&nbsp;%) scales every tap delay by
+        <code>2<sup>&minus;(note&minus;60)/12&middot;t</sup></code>. At
+        100&nbsp;% an octave up halves the delays, so the resonances follow
+        the note. It is computed at note on, never per word; at 0 the taps
+        are exactly as set.
+      </p>
+    </div>
+  </div>
+  <p>
+    All three envelopes per voice — amplitude, FM index and filter morph —
+    are full ADSRs with 0–2&nbsp;s stages. Their falls are exact exponentials
+    (60&nbsp;dB over the set time) computed in 32-bit integer arithmetic,
+    with no floating point and no 64-bit library calls on the audio core.
+    Every setting is a numbered parameter sent as SysEx; at their defaults
+    the new features are exact no-ops, so the boot sound is bit-identical.
+  </p>
+</section>
+
+<section id="studio">
+  <h2><span class="idx">04</span> PION/1 Studio</h2>
+  <p class="lead">
+    A desktop editor (FLTK + SDL2; Linux, macOS and Windows) that previews
+    the exact firmware DSP locally and, with a board connected, sends every
+    change over its USB console port.
+  </p>
+  <ul>
+    <li><b>Tabs</b> — Voice (FM, amp and FM ADSRs), Filter (coefficient
+      multiplier, morph, LFO, morph ADSR), Taps (delay, volume and key
+      tracking), and Matrix A / B with randomize and mutate buttons.</li>
+    <li><b>Playing</b> — an onscreen keyboard plus computer keys
+      (<code>A W S E D&hellip;</code>), with key auto-repeat filtered out.</li>
+    <li><b>Output emulation</b> — the 500&nbsp;kHz bit stream is decimated
+      by a Kaiser FIR that includes the output circuit's poles, then
+      resampled polyphase to the sound card. Profiles: ideal, the GP2 RC
+      filter (the default, ~46&nbsp;dB in-band SNR) and the bare piezo.</li>
+  </ul>
+  <pre data-label="studio"><code>cd app/pion1_studio
+./scripts/build-linux.sh          # or build-macos.sh / scripts\build-windows.bat
+./build/pion1_studio --port /dev/ttyACM0</code></pre>
+</section>
+
 <section id="build">
-  <h2><span class="idx">03</span> Build it</h2>
+  <h2><span class="idx">05</span> Build it</h2>
 
   <h3>Firmware</h3>
   <pre data-label="cmake"><code>export PICO_SDK_PATH=~/pico-sdk
@@ -236,7 +312,7 @@ cmake --build tests/build -j
 </section>
 
 <section id="status">
-  <h2><span class="idx">04</span> Status</h2>
+  <h2><span class="idx">06</span> Status</h2>
   <p>
     An early release. The signal chain is complete and covered by a host
     test suite that checks the actual signal rather than just the code
@@ -245,8 +321,9 @@ cmake --build tests/build -j
 
   <ul class="readout">
     <li class="ok">
-      <span><b>Playback chain</b> — three-voice FM synth bank, Q15 sine and a
-      second-order 1-bit DAC, checked by 75 host checks that measure the
+      <span><b>Playback chain</b> — three-voice FM synth bank with ADSR
+      envelopes, a morphing FDN filter per voice with key tracking, and a
+      second-order 1-bit DAC, checked by 420 host checks that measure the
       signal rather than the code paths.</span>
     </li>
     <li class="ok">
@@ -258,9 +335,10 @@ cmake --build tests/build -j
       <span><b>Console</b> — speaks USB CDC, repeats its banner until you
       type, and verifies the output pad from the host side.</span>
     </li>
-    <li>
-      <span><b>User interface</b> — a handful of keystrokes, not a real
-      interface.</span>
+    <li class="ok">
+      <span><b>Editor</b> — PION/1 Studio edits every parameter, previews
+      the firmware DSP on the desktop and drives the board over USB. On
+      the board itself the console is still a handful of keystrokes.</span>
     </li>
     <li>
       <span><b>Sampler</b> — bench only; it does not yet track the DMA write

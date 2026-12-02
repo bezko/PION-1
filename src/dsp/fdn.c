@@ -2,6 +2,7 @@
 
 #include "fdn.h"
 
+#include "env.h"
 #include "ramfunc.h"
 #include "sine_amp.h"
 
@@ -102,9 +103,25 @@ void pion1_fdn_init(pion1_fdn_t *f)
     f->lfo_increment = PION1_FDN_DEFAULT_LFO_INC;
     f->lfo_depth = 0u;
 
+    /* Morph envelope: armed but neutral (amount 0), closed. */
+    f->menv = 0u;
+    f->menv_attack = 0u;
+    f->menv_attack_words = 0u;
+    f->menv_attack_step = 65536u;
+    f->menv_release_words = 0u;
+    f->menv_frac = 0u;
+    f->menv_release_k = 0xFFFFFFFFu;    /* instant */
+    f->menv_decay_words = 0u;
+    f->menv_decay_k = 0xFFFFFFFFu;
+    f->menv_sustain = 65536u;
+    f->menv_gate = 0u;
+    f->menv_amount = 0;
+
     f->wet = PION1_FDN_DEFAULT_WET;
+    f->coef_scale = 65536u;
 
     for (i = 0; i < PION1_FDN_LINES; i++) {
+        f->tap_vol[i] = 32768;
         f->env_gain[i] = PION1_FDN_ENV_ONE;
         f->env_start[i] = PION1_FDN_ENV_ONE;
         f->env_end[i] = PION1_FDN_ENV_ONE;
@@ -112,6 +129,38 @@ void pion1_fdn_init(pion1_fdn_t *f)
         f->env_words[i] = 0u;
         f->env_left[i] = 0u;
     }
+}
+
+/*
+ * One short of -1.0 at the bottom: lines saturate to int16, so a tap can
+ * be -32768, and -65536 * -32768 = 2^31 would overflow the int32
+ * reinjection product.  -65535 * -32768 fits, and the lerp never leaves
+ * the range of its endpoints.
+ */
+static int32_t clamp_coef(int32_t c)
+{
+    if (c > PION1_FDN_MAT_MAX) {
+        return PION1_FDN_MAT_MAX;
+    }
+    if (c < -(PION1_FDN_MAT_MAX - 1)) {
+        return -(PION1_FDN_MAT_MAX - 1);
+    }
+    return c;
+}
+
+void pion1_fdn_set_coef(pion1_fdn_t *f, int which, uint32_t row,
+                        uint32_t col, int32_t value)
+{
+    if ((which != 0 && which != 1) || row >= PION1_FDN_LINES ||
+        col >= PION1_FDN_LINES) {
+        return;
+    }
+    if (which) {
+        f->mat_b[row][col] = clamp_coef(value);
+    } else {
+        f->mat_a[row][col] = clamp_coef(value);
+    }
+    f->mat_pos = PION1_FDN_MAT_STALE;
 }
 
 void pion1_fdn_set_matrix(pion1_fdn_t *f, int which, const int32_t *rows)
@@ -126,18 +175,7 @@ void pion1_fdn_set_matrix(pion1_fdn_t *f, int which, const int32_t *rows)
     dst = which ? f->mat_b : f->mat_a;
     for (i = 0; i < PION1_FDN_LINES; i++) {
         for (j = 0; j < PION1_FDN_LINES; j++) {
-            int32_t c = rows[i * PION1_FDN_LINES + j];
-
-            /* One short of -1.0 at the bottom: lines saturate to int16,
-             * so a tap can be -32768, and -65536 * -32768 = 2^31 would
-             * overflow the int32 reinjection product.  -65535 * -32768
-             * fits, and the lerp never leaves the range of its endpoints. */
-            if (c > PION1_FDN_MAT_MAX) {
-                c = PION1_FDN_MAT_MAX;
-            } else if (c < -(PION1_FDN_MAT_MAX - 1)) {
-                c = -(PION1_FDN_MAT_MAX - 1);
-            }
-            dst[i][j] = c;
+            dst[i][j] = clamp_coef(rows[i * PION1_FDN_LINES + j]);
         }
     }
     /* An endpoint moved, so the live matrix is out of date even if the
@@ -159,6 +197,19 @@ void pion1_fdn_set_taps(pion1_fdn_t *f, const uint32_t *taps_q8)
         }
         f->tap_q8[i] = t;
     }
+}
+
+void pion1_fdn_set_tap(pion1_fdn_t *f, uint32_t line, uint32_t tap_q8)
+{
+    if (line >= PION1_FDN_LINES) {
+        return;
+    }
+    if (tap_q8 < 256u) {
+        tap_q8 = 256u;
+    } else if (tap_q8 > PION1_FDN_LINE_WORDS * 256u) {
+        tap_q8 = PION1_FDN_LINE_WORDS * 256u;
+    }
+    f->tap_q8[line] = tap_q8;
 }
 
 void pion1_fdn_set_env(pion1_fdn_t *f, uint32_t line, int32_t start,
@@ -189,6 +240,22 @@ void pion1_fdn_set_env(pion1_fdn_t *f, uint32_t line, int32_t start,
         f->env_step[line] = (span + (int32_t)(words / 2u)) / (int32_t)words;
     }
     f->env_left[line] = words;
+}
+
+void pion1_fdn_clear_state(pion1_fdn_t *f)
+{
+    uint32_t i;
+    uint32_t j;
+
+    for (i = 0; i < PION1_FDN_LINES; i++) {
+        for (j = 0; j < PION1_FDN_LINE_WORDS; j++) {
+            f->line[i][j] = 0;
+        }
+    }
+    f->menv = 0u;
+    f->menv_frac = 0u;
+    f->menv_attack = 0u;
+    f->menv_gate = 0u;
 }
 
 void pion1_fdn_retrigger_envs(pion1_fdn_t *f)
@@ -240,9 +307,95 @@ void pion1_fdn_set_wet(pion1_fdn_t *f, uint32_t wet)
     f->wet = (wet > 65536u) ? 65536u : wet;
 }
 
+void pion1_fdn_set_tap_vol(pion1_fdn_t *f, uint32_t line, int32_t vol)
+{
+    if (line >= PION1_FDN_LINES) {
+        return;
+    }
+    if (vol > 65536) {
+        vol = 65536;
+    } else if (vol < -65536) {
+        vol = -65536;
+    }
+    /* Q15 inside, so tap * volume fits int32 and unity is exact. */
+    f->tap_vol[line] = vol / 2;
+}
+
+void pion1_fdn_set_coef_scale(pion1_fdn_t *f, uint32_t scale)
+{
+    f->coef_scale = (scale > 131072u) ? 131072u : scale;
+    f->mat_pos = PION1_FDN_MAT_STALE;   /* re-lerp with the new scale */
+}
+
+void pion1_fdn_set_morph_env(pion1_fdn_t *f, uint32_t attack_words,
+                             uint32_t attack_step, uint32_t release_words,
+                             uint32_t release_k, int32_t amount)
+{
+    f->menv_attack_words = attack_words;
+    f->menv_attack_step = attack_step ? attack_step : 65536u;
+    f->menv_release_words = release_words;
+    f->menv_release_k = release_k;
+    if (amount > 65535) {
+        amount = 65535;
+    } else if (amount < -65535) {
+        amount = -65535;
+    }
+    f->menv_amount = amount;
+}
+
+void pion1_fdn_set_morph_decay(pion1_fdn_t *f, uint32_t decay_words,
+                               uint32_t decay_k, uint32_t sustain)
+{
+    f->menv_decay_words = decay_words;
+    f->menv_decay_k = decay_k;
+    f->menv_sustain = (sustain > 65536u) ? 65536u : sustain;
+}
+
+void pion1_fdn_morph_env_gate(pion1_fdn_t *f, int on)
+{
+    if (on) {
+        /* Retrigger from where the envelope is, not from zero: a new
+         * note during a release continues the sweep instead of jumping. */
+        f->menv_gate = 1u;
+        if (f->menv_attack_words == 0u) {
+            f->menv = 65536u;
+            f->menv_frac = 0u;
+            f->menv_attack = 0u;
+        } else {
+            f->menv_attack = f->menv_attack_words;
+        }
+    } else {
+        f->menv_gate = 0u;
+        f->menv_attack = 0u;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Audio                                                               */
 /* ------------------------------------------------------------------ */
+
+/* One word of the morph envelope.  Cheap, and nothing at all while the
+ * envelope is resting (held at sustain, or closed at zero). */
+static void step_morph_env(pion1_fdn_t *f)
+{
+    if (f->menv_attack != 0u) {
+        f->menv_attack--;
+        f->menv += f->menv_attack_step;
+        f->menv_frac = 0u;
+        if (f->menv >= 65536u || f->menv_attack == 0u) {
+            f->menv = 65536u;
+            f->menv_attack = 0u;
+        }
+    } else if (f->menv_gate) {
+        /* Decay to the sustain level, then hold there (env.h). */
+        if (f->menv != f->menv_sustain || f->menv_frac != 0u) {
+            pion1_env_fall(&f->menv, &f->menv_frac, f->menv_sustain,
+                           f->menv_decay_k);
+        }
+    } else if (f->menv != 0u || f->menv_frac != 0u) {
+        pion1_env_fall(&f->menv, &f->menv_frac, 0u, f->menv_release_k);
+    }
+}
 
 /*
  * Recompute the live matrix as the crossfade of A and B at the effective
@@ -256,7 +409,10 @@ static void PION1_RAMFUNC(relerp_matrix)(pion1_fdn_t *f)
 {
     int32_t lfo = pion1_sine_amp_at(f->lfo_phase);
     int32_t excursion = (lfo * (int32_t)f->lfo_depth) >> 15;
-    int32_t m = (int32_t)f->morph + excursion;
+    /* amount * menv, with menv halved first: 65535 * 65536 would not
+     * fit int32, 65535 * 32768 does. */
+    int32_t sweep = (f->menv_amount * (int32_t)(f->menv >> 1)) >> 15;
+    int32_t m = (int32_t)f->morph + excursion + sweep;
     uint32_t i;
     uint32_t j;
 
@@ -281,7 +437,13 @@ static void PION1_RAMFUNC(relerp_matrix)(pion1_fdn_t *f)
             int32_t a = f->mat_a[i][j];
             int32_t span = f->mat_b[i][j] - a;
 
-            f->mat[i][j] = a + (int32_t)(((int64_t)span * (int64_t)m) >> 16);
+            int32_t v = a + (int32_t)(((int64_t)span * (int64_t)m) >> 16);
+
+            if (f->coef_scale != 65536u) {
+                v = clamp_coef((int32_t)(((int64_t)v *
+                                          (int64_t)f->coef_scale) >> 16));
+            }
+            f->mat[i][j] = v;
         }
     }
 }
@@ -323,7 +485,13 @@ int32_t PION1_RAMFUNC(pion1_fdn_tick)(pion1_fdn_t *f, int32_t x)
         int32_t tap = s0 + (((s1 - s0) * (int32_t)frac) >> 8);
 
         s[i] = tap;
-        out += (tap * f->env_gain[i]) >> 15;
+        {
+            int32_t v = (tap * f->env_gain[i]) >> 15;
+
+            /* |v| <= 32768 and |vol| <= 32768: the product fits, and at
+             * unity (32768) it is exactly v. */
+            out += (v * f->tap_vol[i]) >> 15;
+        }
     }
 
     /* --- wet output for the next word --- */
@@ -355,6 +523,7 @@ int32_t PION1_RAMFUNC(pion1_fdn_tick)(pion1_fdn_t *f, int32_t x)
     /* --- morph housekeeping: the LFO advances at the word rate but is
      * only sampled by the relerp, which is the only consumer. --- */
     f->lfo_phase += f->lfo_increment;
+    step_morph_env(f);
     f->relerp_left--;
     if (f->relerp_left == 0u) {
         f->relerp_left = PION1_FDN_RELERP_WORDS;

@@ -5,38 +5,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "resample.h"
-
-/* The bit rate the firmware shifts out at. */
-#define PION1_FS_HZ 500000u
-#define PION1_WORDS_PER_SEC 15625u
-
-/*
- * The preview ring.  The firmware renders one 32-bit word per 64 us; we
- * render into a power-of-two ring of those words and let the resampler
- * read it as a continuous bit stream, exactly as the host renderers do.
- * 512 words = 32 ms, so the ring holds far more than one callback.
- */
-#define RING_WORDS 512u
-#define RING_MASK  (RING_WORDS - 1u)
+#include "analog.h"
 
 struct Pion1Audio {
     pion1_synth_t synth;
     Pion1Model model;
     uint32_t host_hz;
 
-    /* Audio-thread state: the bit stream and the decimator. */
-    uint32_t ring[RING_WORDS];
-    uint32_t next_word;      /* next ring slot to render into */
-    pion1_resampler_t rs;
+    /* Audio-thread state: the board's output stage.  Each 32-bit word
+     * the synth renders (64 us of the 500 kHz stream) goes straight in;
+     * it asks for words as its read position needs them. */
+    pion1_out_t out;
 
     SDL_AudioDeviceID dev;
 };
-
-static uint32_t step_for(uint32_t host_hz)
-{
-    return (uint32_t)(((uint64_t)PION1_FS_HZ << 16) / host_hz);
-}
 
 static void callback(void *userdata, Uint8 *stream, int len)
 {
@@ -46,28 +28,16 @@ static void callback(void *userdata, Uint8 *stream, int len)
     int i;
 
     for (i = 0; i < n; i++) {
-        /* Keep the resampler's read window (its position plus the boxcar
-         * length) inside freshly rendered words.  One output sample
-         * consumes ~11 source bits at 44.1 kHz, so we render a new word
-         * whenever the read position approaches the write head. */
-        uint32_t read_word = (uint32_t)(a->rs.acc >> 16) >> 5;
+        double v;
 
-        while ((a->next_word - read_word) < 3u) {
-            a->ring[a->next_word & RING_MASK] =
-                pion1_synth_tick(&a->synth, a->model.master);
-            a->next_word++;
-            read_word = (uint32_t)(a->rs.acc >> 16) >> 5;
+        while (pion1_out_needs_word(&a->out)) {
+            pion1_out_push_word(&a->out,
+                                pion1_synth_tick(&a->synth, a->model.master));
         }
-
-        {
-            double level = pion1_resample_analog(&a->rs, a->ring,
-                                                 RING_WORDS * 32u);
-            double v = level * 32767.0;
-
-            if (v > 32767.0) v = 32767.0;
-            if (v < -32768.0) v = -32768.0;
-            out[i] = (int16_t)v;
-        }
+        v = pion1_out_sample(&a->out) * 32767.0;
+        if (v > 32767.0) v = 32767.0;
+        if (v < -32768.0) v = -32768.0;
+        out[i] = (int16_t)v;
     }
 }
 
@@ -75,7 +45,6 @@ Pion1Audio *pion1_audio_create(uint32_t host_hz)
 {
     Pion1Audio *a = (Pion1Audio *)calloc(1, sizeof(Pion1Audio));
     SDL_AudioSpec want, have;
-    uint32_t i;
 
     if (!a) {
         return NULL;
@@ -83,13 +52,7 @@ Pion1Audio *pion1_audio_create(uint32_t host_hz)
     a->host_hz = host_hz;
     pion1_model_defaults(&a->model);
     pion1_synth_init(&a->synth);
-    pion1_model_apply(&a->synth, &a->model);
-    pion1_resampler_init(&a->rs, PION1_TIER_BOXCAR, 32u, step_for(host_hz));
-
-    for (i = 0; i < RING_WORDS; i++) {
-        a->ring[i] = 0x55555555u;   /* the 1-bit zero */
-    }
-    a->next_word = 0u;
+    pion1_model_apply(&a->synth, NULL, &a->model);
 
     SDL_zero(want);
     want.freq = (int)host_hz;
@@ -98,11 +61,16 @@ Pion1Audio *pion1_audio_create(uint32_t host_hz)
     want.samples = 1024;
     want.callback = callback;
     want.userdata = a;
-    a->dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    a->dev = SDL_OpenAudioDevice(NULL, 0, &want, &have,
+                                 SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     if (!a->dev) {
         free(a);
         return NULL;
     }
+    /* The device opens paused; build the output stage for the rate it
+     * actually runs at. */
+    a->host_hz = (uint32_t)have.freq;
+    pion1_out_init(&a->out, a->host_hz, PION1_OUT_RC);
     return a;
 }
 
@@ -120,8 +88,8 @@ void pion1_audio_unlock(Pion1Audio *a) { SDL_UnlockAudioDevice(a->dev); }
 
 void pion1_audio_apply_model(Pion1Audio *a, const Pion1Model *m)
 {
+    pion1_model_apply(&a->synth, &a->model, m);
     a->model = *m;
-    pion1_model_apply(&a->synth, m);
 }
 
 void pion1_audio_note(Pion1Audio *a, int pitch, int on)
@@ -142,10 +110,44 @@ void pion1_audio_all_off(Pion1Audio *a)
 void pion1_audio_clear_filter(Pion1Audio *a)
 {
     SDL_LockAudioDevice(a->dev);
-    pion1_fdn_init(&a->synth.fdn);
-    pion1_model_apply(&a->synth, &a->model);
+    {
+        static const uint32_t later[] = {
+            PION1_PARAM_MORPH_DECAY, PION1_PARAM_MORPH_SUSTAIN,
+            PION1_PARAM_FDN_COEF_SCALE,
+            PION1_PARAM_FDN_TAP_VOL + 0u, PION1_PARAM_FDN_TAP_VOL + 1u,
+            PION1_PARAM_FDN_TAP_VOL + 2u, PION1_PARAM_FDN_TAP_VOL + 3u,
+            PION1_PARAM_FDN_TAP_VOL + 4u, PION1_PARAM_FDN_TAP_VOL + 5u,
+            PION1_PARAM_FDN_TAP_VOL + 6u, PION1_PARAM_FDN_TAP_VOL + 7u,
+            PION1_PARAM_FDN_TRACK
+        };
+        uint32_t id;
+        uint32_t i;
+
+        /* A fresh network, then the editor's filter settings again (and
+         * only those: the voice settings were never lost).  The filter's
+         * numbers are one block plus the ones appended after it. */
+        for (i = 0; i < PION1_SYNTH_VOICES; i++) {
+            pion1_fdn_init(&a->synth.fdn[i]);
+        }
+        for (id = PION1_PARAM_FDN_WET; id < PION1_PARAM_FDN_MAT_B + 64u; id++) {
+            (void)pion1_synth_param_set(&a->synth, id, a->model.param[id]);
+        }
+        for (i = 0; i < sizeof(later) / sizeof(later[0]); i++) {
+            (void)pion1_synth_param_set(&a->synth, later[i],
+                                        a->model.param[later[i]]);
+        }
+    }
     SDL_UnlockAudioDevice(a->dev);
 }
+
+void pion1_audio_set_output(Pion1Audio *a, int profile)
+{
+    SDL_LockAudioDevice(a->dev);
+    pion1_out_set_profile(&a->out, (pion1_out_profile_t)profile);
+    SDL_UnlockAudioDevice(a->dev);
+}
+
+uint32_t pion1_audio_host_hz(Pion1Audio *a) { return a->host_hz; }
 
 uint32_t pion1_audio_voices(Pion1Audio *a)
 {

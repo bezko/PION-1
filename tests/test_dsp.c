@@ -1537,6 +1537,561 @@ static void test_params(void)
           "an out-of-range index reads back as zero");
 }
 
+static void test_envelopes(void)
+{
+    static pion1_synth_t s;
+    static const uint32_t words[] = { 1u, 16u, 469u, 3855u, 15625u, 46875u };
+    uint32_t i;
+
+    SECTION("envelopes");
+
+    /* --- release multiplier: integer exp2 against the real formula --- */
+    CHECK(pion1_env_release_mul(0u) == 0u, "release 0 is instant");
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        double want = 65536.0 * pow(10.0, -3.0 / (double)words[i]);
+        double got = (double)pion1_env_release_mul(words[i]);
+
+        if (want > 65535.0) {
+            want = 65535.0;
+        }
+        CHECK(fabs(got - want) <= 2.0 + want * 1e-4,
+              "release_mul(%lu) = %.0f, want %.1f", (unsigned long)words[i],
+              got, want);
+    }
+
+    /* --- the 0.32 fall rate matches 1 - 10^(-3/words) to 0.1 % --- */
+    CHECK(pion1_env_fall_k(0u) == 0xFFFFFFFFu, "fall_k 0 is instant");
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        double want = 4294967296.0 * (1.0 - pow(10.0, -3.0 / (double)words[i]));
+        double got = (double)pion1_env_fall_k(words[i]);
+
+        CHECK(fabs(got - want) <= 2.0 + want * 1e-3,
+              "fall_k(%lu) = %.0f, want %.1f", (unsigned long)words[i],
+              got, want);
+    }
+
+    /* --- a slow decay stays on its curve to the bottom: a 3 s decay to
+     * sustain 0 is -20 dB at 1 s, -40 at 2 s, -50 at 2.5 s (each within
+     * ~0.5 dB).  The old 16-bit stage went linear below ~8000 and was
+     * silent by 1.6 s. --- */
+    {
+        static const struct { uint32_t at; uint32_t lo, hi; } pts[] = {
+            { 15625u, 6200u, 6950u },     /* 6554 */
+            { 31250u,  620u,  695u },     /*  655 */
+            { 39063u,  195u,  220u },     /*  207 */
+        };
+        uint32_t w = 0u, j;
+
+        pion1_synth_init(&s);
+        pion1_synth_set_fm(&s, 1u, 0u);
+        pion1_synth_set_amp_env(&s, 0u, 0u);
+        pion1_synth_set_amp_decay(&s, 46875u, 0u);
+        pion1_synth_note_on(&s, 69);
+        for (j = 0; j < 3u; j++) {
+            for (; w < pts[j].at; w++) {
+                (void)pion1_synth_tick(&s, 65535u);
+            }
+            CHECK(s.voice[0].env >= pts[j].lo && s.voice[0].env <= pts[j].hi,
+                  "3 s decay at word %lu: %lu, want %lu..%lu",
+                  (unsigned long)pts[j].at, (unsigned long)s.voice[0].env,
+                  (unsigned long)pts[j].lo, (unsigned long)pts[j].hi);
+        }
+    }
+
+    /* --- a 20 s release is -30 dB at 10 s (+-0.5 dB) --- */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    pion1_synth_set_amp_env(&s, 0u, 312500u);
+    pion1_synth_note_on(&s, 69);
+    (void)pion1_synth_tick(&s, 65535u);
+    pion1_synth_note_off(&s, 69);
+    for (i = 0; i < 156250u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env >= 1956u && s.voice[0].env <= 2195u,
+          "20 s release at 10 s: %lu, want ~2072",
+          (unsigned long)s.voice[0].env);
+
+    /* --- amplitude: the attack lands on full scale on time, the release
+     * reaches -60 dB on time (+-10 %), then the voice frees itself --- */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    pion1_synth_set_amp_env(&s, 160u, 1563u);
+    pion1_synth_note_on(&s, 69);
+    for (i = 0; i < 159u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env < 65535u, "the attack is still rising at word 159");
+    (void)pion1_synth_tick(&s, 65535u);
+    (void)pion1_synth_tick(&s, 65535u);
+    CHECK(s.voice[0].env == 65535u, "the attack reaches full scale on time");
+    pion1_synth_note_off(&s, 69);
+    for (i = 0; i < 1400u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env > 65u, "the release is not at -60 dB early (%lu)",
+          (unsigned long)s.voice[0].env);
+    for (i = 0; i < 320u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env < 66u, "the release reaches -60 dB on time (%lu)",
+          (unsigned long)s.voice[0].env);
+    for (i = 0; i < 20000u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(!s.voice[0].active, "a released voice frees itself");
+
+    /* --- FM: amount 1 sweeps the index from zero over the attack,
+     * and back down over the release --- */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 2u, 512u);
+    pion1_synth_set_fm_env(&s, 100u, 500u, 65536u);
+    pion1_synth_note_on(&s, 60);
+    CHECK(s.voice[0].fm_k == 0u, "full FM amount starts at index 0");
+    for (i = 0; i < 50u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].fm_k > (512u << 9) / 3u &&
+              s.voice[0].fm_k < (512u << 9) * 2u / 3u,
+          "half-way up the FM attack (k %lu)",
+          (unsigned long)s.voice[0].fm_k);
+    for (i = 0; i < 60u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].fm_k == (512u << 9), "the FM attack ends at the index");
+    pion1_synth_note_off(&s, 60);
+    for (i = 0; i < 500u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].fm_k < (512u << 9) / 900u,
+          "the FM release falls 60 dB on time (k %lu)",
+          (unsigned long)s.voice[0].fm_k);
+
+    /* Amount 0 is the old behaviour: a constant index, envelope or not. */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm_env(&s, 100u, 10u, 0u);
+    pion1_synth_note_on(&s, 60);
+    CHECK(s.voice[0].fm_k == (90u << 9), "FM amount 0 keeps the index");
+
+    /* --- morph envelope: each voice's opens on its note and closes on
+     * its own note off --- */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    /* A long amp release keeps the voice (and so its filter) running. */
+    pion1_synth_set_amp_env(&s, 0u, 15625u);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_MORPH_ENV_AMOUNT, 65535);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_MORPH_RELEASE, 200);
+    pion1_synth_note_on(&s, 60);
+    pion1_synth_note_on(&s, 64);
+    CHECK(s.voice[0].pitch == 60u && s.voice[1].pitch == 64u,
+          "two notes on two voices");
+    for (i = 0; i < 2u * PION1_FDN_RELERP_WORDS; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.fdn[0].mat[0][0] == s.fdn[0].mat_b[0][0] + 1 ||
+              s.fdn[0].mat[0][0] == s.fdn[0].mat_b[0][0],
+          "a held note sweeps its filter's morph to B (%ld vs %ld)",
+          (long)s.fdn[0].mat[0][0], (long)s.fdn[0].mat_b[0][0]);
+    pion1_synth_note_off(&s, 60);
+    CHECK(s.fdn[0].menv_gate == 0u, "its key up closes its morph envelope");
+    CHECK(s.fdn[1].menv_gate == 1u, "the other held note's stays open");
+    CHECK(s.fdn[2].menv_gate == 0u, "an unused voice's never opened");
+    for (i = 0; i < 400u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.fdn[0].mat[0][0] == s.fdn[0].mat_a[0][0],
+          "the release brings the morph back to A (%ld)",
+          (long)s.fdn[0].mat[0][0]);
+    CHECK(s.fdn[1].mat[0][0] != s.fdn[1].mat_a[0][0],
+          "while the held voice's stays on B");
+    pion1_synth_note_off(&s, 64);
+    CHECK(s.fdn[1].menv_gate == 0u, "the second key up closes the second");
+
+    /* --- ADSR: a held note decays to the sustain level and stays,
+     * and the release starts from there --- */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    pion1_synth_set_amp_env(&s, 16u, 1563u);
+    pion1_synth_set_amp_decay(&s, 1563u, 32768u);
+    pion1_synth_note_on(&s, 69);
+    for (i = 0; i < 17u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env > 60000u, "the decay starts from the top (%lu)",
+          (unsigned long)s.voice[0].env);
+    for (i = 0; i < 390u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    /* A quarter of the 60 dB time is -15 dB of the distance: ~5800. */
+    CHECK(s.voice[0].env > 32768u + 4800u && s.voice[0].env < 32768u + 6800u,
+          "a quarter of the decay is -15 dB of the way (%lu)",
+          (unsigned long)s.voice[0].env);
+    for (i = 0; i < 3000u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env == 32768u, "the decay settles on the sustain (%lu)",
+          (unsigned long)s.voice[0].env);
+    pion1_synth_note_off(&s, 69);
+    (void)pion1_synth_tick(&s, 65535u);
+    CHECK(s.voice[0].env < 32768u && s.voice[0].env > 32000u,
+          "the release starts from the sustain level");
+
+    /* No attack and no decay: straight to the sustain level. */
+    pion1_synth_init(&s);
+    pion1_synth_set_amp_env(&s, 0u, 1563u);
+    pion1_synth_set_amp_decay(&s, 0u, 16384u);
+    pion1_synth_note_on(&s, 69);
+    (void)pion1_synth_tick(&s, 65535u);
+    CHECK(s.voice[0].env == 16384u, "decay 0 jumps to the sustain (%lu)",
+          (unsigned long)s.voice[0].env);
+
+    /* Sustain at full (the default) never moves the held level. */
+    pion1_synth_init(&s);
+    pion1_synth_set_amp_env(&s, 0u, 1563u);
+    pion1_synth_set_amp_decay(&s, 100u, 65536u);
+    pion1_synth_note_on(&s, 69);
+    for (i = 0; i < 500u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].env == 65535u, "full sustain holds at full");
+
+    /* FM: sustain 0 with the full amount closes the index while held. */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 2u, 512u);
+    pion1_synth_set_fm_env(&s, 10u, 500u, 65536u);
+    pion1_synth_set_fm_decay(&s, 100u, 0u);
+    pion1_synth_note_on(&s, 60);
+    for (i = 0; i < 11u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].fm_k > (512u << 9) * 9u / 10u,
+          "the FM attack still peaks (k %lu)", (unsigned long)s.voice[0].fm_k);
+    for (i = 0; i < 300u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].active && s.voice[0].fm_k == 0u,
+          "the FM decay settles on sustain 0 while held (k %lu)",
+          (unsigned long)s.voice[0].fm_k);
+
+    /* Morph: sustain 0 brings a held chord back to A. */
+    pion1_synth_init(&s);
+    pion1_synth_set_fm(&s, 1u, 0u);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_MORPH_ENV_AMOUNT, 65535);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_MORPH_DECAY, 100);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_MORPH_SUSTAIN, 0);
+    pion1_synth_note_on(&s, 60);
+    for (i = 0; i < 400u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.fdn[0].menv_gate == 1u && s.fdn[0].menv == 0u &&
+              s.fdn[0].mat[0][0] == s.fdn[0].mat_a[0][0],
+          "the morph decay settles on sustain 0 while held (menv %lu)",
+          (unsigned long)s.fdn[0].menv);
+}
+
+/* One filter per voice, its taps scaled by keyboard tracking. */
+static void test_fdn_tracking(void)
+{
+    static pion1_synth_t s;
+    uint32_t i;
+    int32_t t;
+
+    /* Tracking 0 (the default): every note gets the taps as set. */
+    pion1_synth_init(&s);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 0u, 4096);
+    pion1_synth_note_on(&s, 84);
+    pion1_synth_note_on(&s, 36);
+    CHECK(s.fdn[0].tap_q8[0] == 4096u && s.fdn[1].tap_q8[0] == 4096u,
+          "no tracking leaves the taps as set");
+    for (i = 1; i < PION1_FDN_LINES; i++) {
+        CHECK(s.fdn[0].tap_q8[i] == s.tap_base_q8[i],
+              "no tracking: line %lu as set", (unsigned long)i);
+    }
+
+    /* 100 %: an octave up halves the delays, an octave down doubles them. */
+    pion1_synth_init(&s);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 0u, 4096);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TRACK, 65536);
+    pion1_synth_note_on(&s, 72);
+    pion1_synth_note_on(&s, 48);
+    pion1_synth_note_on(&s, 60);
+    CHECK(s.fdn[0].tap_q8[0] == 2048u,
+          "100 %%, C5: half the delay (%lu)", (unsigned long)s.fdn[0].tap_q8[0]);
+    CHECK(s.fdn[1].tap_q8[0] == 8192u,
+          "100 %%, C3: twice the delay (%lu)", (unsigned long)s.fdn[1].tap_q8[0]);
+    CHECK(s.fdn[2].tap_q8[0] == 4096u, "100 %%, C4: the delay as set");
+    CHECK(pion1_synth_param_get(&s, PION1_PARAM_FDN_TAP + 0u) == 4096,
+          "the parameter reads back the base delay");
+
+    /* Lengthened taps clamp at the line length. */
+    pion1_synth_all_notes_off(&s);
+    pion1_synth_init(&s);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 0u, 6000);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TRACK, 65536);
+    pion1_synth_note_on(&s, 48);
+    CHECK(s.fdn[0].tap_q8[0] == PION1_FDN_LINE_WORDS * 256u,
+          "a long tracked tap clamps to the line");
+
+    /* 50 %: an octave is a half octave of delay, 4096 / sqrt 2 = 2896. */
+    pion1_synth_init(&s);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 0u, 4096);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TRACK, 32768);
+    pion1_synth_note_on(&s, 72);
+    t = (int32_t)s.fdn[0].tap_q8[0];
+    CHECK(t >= 2894 && t <= 2898, "50 %%, C5: 1/sqrt 2 (%ld)", (long)t);
+
+    /* Moving tracking retracks a sounding note; tracking follows the
+     * transposed note. */
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TRACK, 65536);
+    CHECK(s.fdn[0].tap_q8[0] == 2048u, "a held note is retracked");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 0u, 2048);
+    CHECK(s.fdn[0].tap_q8[0] == 1024u, "a new base delay is tracked too");
+    pion1_synth_init(&s);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 0u, 4096);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TRACK, 65536);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_TRANSPOSE, 12);
+    pion1_synth_note_on(&s, 60);
+    CHECK(s.fdn[0].tap_q8[0] == 2048u, "tracking uses the transposed note");
+
+    /* Clamped, and it reads back. */
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TRACK, 99999);
+    CHECK(pion1_synth_param_get(&s, PION1_PARAM_FDN_TRACK) == 65536,
+          "tracking is clamped to 100 %%");
+
+    /* A filter setting reaches every voice's network. */
+    pion1_synth_init(&s);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_MORPH, 12345);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_MAT_A + 9u, -1000);
+    for (i = 0; i < PION1_SYNTH_VOICES; i++) {
+        CHECK(s.fdn[i].morph == 12345u && s.fdn[i].mat_a[1][1] == -1000,
+              "voice %lu's filter gets the settings", (unsigned long)i);
+    }
+
+    /* Each voice rings its own filter: with the VCA after it, a voice
+     * whose envelope is done is silent, filter included, and a voice
+     * starting from silence starts from empty lines. */
+    pion1_synth_init(&s);
+    pion1_synth_set_amp_env(&s, 0u, 50u);
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_WET, 65536);
+    for (i = 0; i < PION1_FDN_LINES; i++) {
+        (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_MAT_A + i * 9u, 60000);
+    }
+    pion1_synth_note_on(&s, 69);
+    for (i = 0; i < 200u; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(s.voice[0].wet_prev != 0, "a sounding voice's filter rings");
+    pion1_synth_note_off(&s, 69);
+    for (i = 0; i < 2000u && s.voice[0].active; i++) {
+        (void)pion1_synth_tick(&s, 65535u);
+    }
+    CHECK(!s.voice[0].active && s.voice[0].wet_prev == 0,
+          "the VCA closing silences the voice's filter");
+    CHECK(pion1_synth_tick(&s, 65535u) == 0x55555555u,
+          "and the output is the 1-bit zero at once");
+    pion1_synth_note_on(&s, 69);
+    {
+        uint32_t j;
+        int32_t sum = 0;
+
+        for (i = 0; i < PION1_FDN_LINES; i++) {
+            for (j = 0; j < PION1_FDN_LINE_WORDS; j++) {
+                sum |= s.fdn[0].line[i][j];
+            }
+        }
+        CHECK(sum == 0, "a new note starts its filter empty");
+    }
+}
+
+static void test_fdn_out_controls(void)
+{
+    static pion1_fdn_t f;
+    int64_t energy[3];
+    uint32_t i;
+    uint32_t k;
+
+    SECTION("filter tap volumes and coefficient multiplier");
+
+    /* An impulse through a full-wet network: all taps at volume 0 is
+     * silence, one tap at -1 is that tap inverted, and the default (all
+     * at unity) is the old output exactly. */
+    for (k = 0; k < 3u; k++) {
+        pion1_fdn_init(&f);
+        pion1_fdn_set_wet(&f, 65536u);
+        for (i = 0; i < PION1_FDN_LINES; i++) {
+            if (k == 0u) {
+                pion1_fdn_set_tap_vol(&f, i, 0);
+            } else if (k == 1u) {
+                pion1_fdn_set_tap_vol(&f, i, i == 0u ? -65536 : 0);
+            }
+        }
+        energy[k] = 0;
+        for (i = 0; i < 2000u; i++) {
+            int32_t y = pion1_fdn_tick(&f, i == 0u ? 20000 : 0);
+
+            energy[k] += (int64_t)y * y;
+            if (k == 1u && i == 32u) {
+                CHECK(y == -20000, "line 0 (tap 32) inverted: %ld", (long)y);
+            }
+        }
+    }
+    CHECK(energy[0] == 0, "all tap volumes at 0 are silent");
+    CHECK(energy[1] > 0 && energy[2] > energy[1],
+          "one tap is quieter than all of them");
+
+    /* Coefficient multiplier: 0 empties the live matrix, 2.0 doubles it
+     * (within the clamp), 1.0 leaves it exactly as lerped. */
+    pion1_fdn_init(&f);
+    for (i = 0; i < 2u * PION1_FDN_RELERP_WORDS; i++) {
+        (void)pion1_fdn_tick(&f, 0);
+    }
+    {
+        int32_t base = f.mat[0][0];
+
+        pion1_fdn_set_coef_scale(&f, 0u);
+        for (i = 0; i < PION1_FDN_RELERP_WORDS; i++) {
+            (void)pion1_fdn_tick(&f, 0);
+        }
+        CHECK(f.mat[0][0] == 0 && f.mat[3][5] == 0, "multiplier 0 empties it");
+        pion1_fdn_set_coef_scale(&f, 98304u);
+        for (i = 0; i < PION1_FDN_RELERP_WORDS; i++) {
+            (void)pion1_fdn_tick(&f, 0);
+        }
+        CHECK(f.mat[0][0] == (int32_t)(((int64_t)base * 98304) >> 16),
+              "multiplier 1.5 scales it (%ld from %ld)", (long)f.mat[0][0],
+              (long)base);
+        pion1_fdn_set_coef_scale(&f, 65536u);
+        for (i = 0; i < PION1_FDN_RELERP_WORDS; i++) {
+            (void)pion1_fdn_tick(&f, 0);
+        }
+        CHECK(f.mat[0][0] == base, "multiplier 1.0 is exact");
+    }
+}
+
+static void test_param_table(void)
+{
+    static pion1_synth_t s;
+    static pion1_synth_t fresh;
+    uint32_t id;
+    uint32_t bad = 0u;
+
+    SECTION("parameter table");
+
+    pion1_synth_init(&s);
+    pion1_synth_init(&fresh);
+
+    /* Setting every parameter to the value it reads back changes nothing
+     * the editor can see: get/set agree on units for every number. */
+    for (id = 0; id < PION1_PARAM_COUNT; id++) {
+        int32_t v = pion1_synth_param_get(&s, id);
+
+        (void)pion1_synth_param_set(&s, id, v);
+        if (pion1_synth_param_get(&s, id) != v) {
+            bad++;
+        }
+    }
+    CHECK(bad == 0u, "every parameter reads back what was set (%lu bad)",
+          (unsigned long)bad);
+
+    CHECK(pion1_synth_param_set(&s, PION1_PARAM_COUNT, 1) == 0,
+          "an unknown number is refused");
+    CHECK(pion1_synth_param_get(&s, 1000u) == 0, "and reads as zero");
+
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_MAT_B + 3u * 8u + 5u,
+                                -40000);
+    CHECK(s.fdn[0].mat_b[3][5] == -40000, "matrix B entry (3,5) by number");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_MAT_A, -70000);
+    CHECK(s.fdn[0].mat_a[0][0] == -65535, "matrix entries are clamped");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP + 7u, 5u * 256u + 128u);
+    CHECK(s.fdn[0].tap_q8[7] == 5u * 256u + 128u, "tap 7 by number, Q8");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP, 1u);
+    CHECK(s.fdn[0].tap_q8[0] == 256u, "taps are clamped to one word");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_TAP_VOL + 2u, -65536);
+    CHECK(s.fdn[0].tap_vol[2] == -32768 &&
+              pion1_synth_param_get(&s, PION1_PARAM_FDN_TAP_VOL + 2u) == -65536,
+          "tap volume by number, signed");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_COEF_SCALE, 999999);
+    CHECK(s.fdn[0].coef_scale == 131072u, "coefficient multiplier is clamped");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_TRANSPOSE, -12);
+    CHECK(s.transpose == -12, "transpose is signed");
+    (void)pion1_synth_param_set(&s, PION1_PARAM_FM_RATIO, 9);
+    CHECK(s.fm_ratio == PION1_SYNTH_MAX_RATIO, "FM ratio is clamped");
+
+    /* The defaults are what the firmware boots with. */
+    CHECK(pion1_synth_param_get(&fresh, PION1_PARAM_FM_INDEX) == 90 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_AMP_ATTACK) == 3855 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_FM_ENV_AMOUNT) == 0 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_MORPH_ENV_AMOUNT) == 0 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_AMP_SUSTAIN) == 65536 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_FM_SUSTAIN) == 65536 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_MORPH_SUSTAIN) == 65536 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_FDN_COEF_SCALE) == 65536 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_FDN_TAP_VOL + 7u) == 65536 &&
+              pion1_synth_param_get(&fresh, PION1_PARAM_FDN_TRACK) == 0,
+          "defaults match the boot sound");
+}
+
+static void test_midi_sysex(void)
+{
+    pion1_midi_parser_t p;
+    pion1_midi_event_t ev;
+    uint8_t msg[16];
+    uint32_t n;
+    uint32_t i;
+    int last = 0;
+
+    SECTION("midi sysex parameters");
+
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+
+    n = pion1_midi_sysex_param(msg, PION1_PARAM_FDN_MAT_B + 63u, -65535);
+    CHECK(n == 12u, "a set-param message is 12 bytes");
+    for (i = 0; i < n; i++) {
+        CHECK(i == 0 || i == n - 1u || msg[i] < 0x80u,
+              "byte %lu of the body is a data byte", (unsigned long)i);
+        last = pion1_midi_feed(&p, msg[i]);
+    }
+    CHECK(last == 2, "EOX completes the parameter event");
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.kind == PION1_MIDI_PARAM &&
+              ev.param == PION1_PARAM_FDN_MAT_B + 63u && ev.value == -65535,
+          "the event carries id %u and a negative value (%ld)",
+          (unsigned)ev.param, (long)ev.value);
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0,
+          "a console key after sysex is a key again");
+
+    /* Big positive value round trip. */
+    n = pion1_midi_sysex_param(msg, 2u, 0x7FFFFFFF);
+    for (i = 0; i < n; i++) {
+        (void)pion1_midi_feed(&p, msg[i]);
+    }
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.value == 0x7FFFFFFF,
+          "a full 31-bit value survives the 7-bit packing");
+
+    /* Someone else's sysex, a truncated one, and one cut by a status
+     * byte all queue nothing. */
+    {
+        static const uint8_t other[] = { 0xF0, 0x43, 0x10, 0x01, 0xF7 };
+        for (i = 0; i < sizeof(other); i++) {
+            (void)pion1_midi_feed(&p, other[i]);
+        }
+    }
+    n = pion1_midi_sysex_param(msg, 5u, 1000);
+    for (i = 0; i < n - 3u; i++) {
+        (void)pion1_midi_feed(&p, msg[i]);
+    }
+    (void)pion1_midi_feed(&p, 0xF7u);
+    for (i = 0; i < n - 1u; i++) {
+        (void)pion1_midi_feed(&p, msg[i]);
+    }
+    (void)pion1_midi_feed(&p, 0x90u);   /* aborts the sysex */
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 100u);
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.kind == PION1_MIDI_NOTE_ON,
+          "only the note after the broken sysex blocks is queued");
+    CHECK(pion1_midi_pop(&ev) == 0, "and nothing else");
+}
+
 static void test_fdn(void)
 {
     static pion1_fdn_t f;
@@ -1706,7 +2261,7 @@ static void test_fdn(void)
         uint32_t any_words = 0u;
 
         pion1_synth_init(&s);
-        pion1_fdn_set_wet(&s.fdn, 40000u);
+        (void)pion1_synth_param_set(&s, PION1_PARAM_FDN_WET, 40000);
         pion1_synth_note_on(&s, 69);
         for (i = 0; i < 3000u; i++) {
             if (pion1_synth_tick(&s, 65535u) != 0x55555555u) {
@@ -1743,6 +2298,11 @@ int main(void)
     test_midi_system_common();
     test_params();
     test_fdn();
+    test_envelopes();
+    test_param_table();
+    test_fdn_out_controls();
+    test_fdn_tracking();
+    test_midi_sysex();
 
     printf("\n---------------------\n");
     printf("%d checks, %d failures\n", g_checks, g_failures);

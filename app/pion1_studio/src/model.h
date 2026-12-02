@@ -8,34 +8,45 @@
 extern "C" {
 #endif
 
-/* The LFO rate the firmware uses: ~0.6 Hz at the 15625 word/s rate. */
-#define PION1_MODEL_FDN_LFO_INC 16536u
-
 typedef pion1_synth_t Pion1Synth;
 
 /*
- * The set of parameters the editor edits.  This mirrors exactly what the
- * firmware console exposes (main.c's g_* variables), nothing more.
+ * What the editor edits.
+ *
+ * `param` is indexed by the firmware's own parameter numbers
+ * (PION1_PARAM_* in synth.h), in the DSP's own units, and applied through
+ * the same pion1_synth_param_set() the board's SysEx handler calls -- so
+ * the preview and the board cannot disagree about what a value means.
+ *
+ * Master and mute are not synth parameters: on the board they live in
+ * the console's parameter bank, so they still travel as console keys.
  */
 typedef struct {
     uint32_t master;         /* 0..65535 */
-    uint32_t fm_index_q8;    /* 0..1024 (4 cycles) */
-    uint32_t fm_ratio;       /* 1..4 */
-    uint32_t env_preset;     /* 0 slow, 1 pluck, 2 pad */
-    int32_t  transpose;      /* semitones, clamped -48..48 */
-    uint32_t synth_on;       /* mute flag */
-
-    uint32_t fdn_wet;        /* 0..65536 */
-    uint32_t fdn_morph;      /* 0..65535 */
-    uint32_t fdn_lfo_depth;  /* 0..32768 */
-    uint32_t fdn_env_fade;   /* 0 static, 1 fade */
+    uint32_t synth_on;       /* 0 = muted */
+    int32_t param[PION1_PARAM_COUNT];
 } Pion1Model;
 
-/* The firmware's default sound (and the app's startup model). */
+/* The firmware's boot state, read back from a freshly initialised synth. */
+void pion1_model_firmware(Pion1Model *m);
+
+/*
+ * The editor's starting point: the boot state, except that the filter's
+ * level is set by the per-tap volumes rather than wet, so wet is pinned
+ * at 100 % and every tap volume starts at 0.  The sound is the same as
+ * the boot sound (the filter is silent either way).
+ */
 void pion1_model_defaults(Pion1Model *m);
 
-/* Push the model into the portable synth (the exact firmware DSP). */
-void pion1_model_apply(Pion1Synth *s, const Pion1Model *m);
+/*
+ * Push the model into the synth.  Only parameters that differ from
+ * `oldm` are applied; oldm NULL applies every one.  Applying only the
+ * changes matters: setting an envelope parameter switches the bank from
+ * the preset's release arithmetic to the editor's curve, so an untouched
+ * setting must stay untouched.
+ */
+void pion1_model_apply(Pion1Synth *s, const Pion1Model *oldm,
+                       const Pion1Model *m);
 
 #ifdef __cplusplus
 }

@@ -12,9 +12,10 @@ extern "C" {
 
 /*
  * The preview engine: the firmware's exact synth, ticked at the word rate
- * inside the SDL audio callback, decimated to the host sample rate with
- * the same boxcar resampler the host renderers use.  This is emulation,
- * not a model of the sound -- what you hear is the board's DSP.
+ * inside the SDL audio callback, and its 500 kHz one-bit stream played
+ * through an emulation of the board's output stage (analog.h): a clean
+ * band limit, then the chosen output circuit.  The DSP is emulation, not
+ * a model -- what you hear is the board's bit stream.
  *
  * Note timing is quantized to the 64 us output word, exactly as on the
  * device; the GUI applies notes with the SDL audio lock held.
@@ -33,6 +34,11 @@ void        pion1_audio_note(Pion1Audio *a, int pitch, int on);
 void        pion1_audio_all_off(Pion1Audio *a);
 void        pion1_audio_clear_filter(Pion1Audio *a);   /* kill ringing */
 uint32_t    pion1_audio_voices(Pion1Audio *a);
+
+/* Output circuit to emulate: a pion1_out_profile_t (analog.h).  The
+ * default is PION1_OUT_RC, the documented reconstruction filter. */
+void        pion1_audio_set_output(Pion1Audio *a, int profile);
+uint32_t    pion1_audio_host_hz(Pion1Audio *a);
 
 #ifdef __cplusplus
 }
