@@ -70,6 +70,10 @@
  * 16th word keeps an 8x8 morph at ~40 cycles per word instead of ~640. */
 #define PION1_FDN_RELERP_WORDS 16u
 
+/* A morph position the relerp can never produce (it clamps to 0..65535):
+ * marks the live matrix as out of date after an endpoint changes. */
+#define PION1_FDN_MAT_STALE 0xFFFFFFFFu
+
 /* Envelope presets for the tap gains. */
 #define PION1_FDN_ENV_STATIC 0u   /* unity, no ramp (the default) */
 #define PION1_FDN_ENV_FADE   1u   /* bloom to full, fade to zero over 1 s */
@@ -87,6 +91,8 @@ typedef struct {
     int32_t mat[PION1_FDN_LINES][PION1_FDN_LINES];
     uint32_t morph;                     /* 0..65535 crossfade A -> B */
     uint32_t relerp_left;               /* words until the next relerp */
+    uint32_t mat_pos;                   /* position `mat` was lerped at;
+                                         * PION1_FDN_MAT_STALE = redo it */
 
     /* Shared LFO, applied to the effective morph position. */
     uint32_t lfo_phase;
@@ -114,8 +120,9 @@ void pion1_fdn_init(pion1_fdn_t *f);
 /*
  * Set one matrix endpoint (`which` 0 = A, 1 = B).  `rows` is 64 signed
  * 16.16 coefficients, row-major (row = destination line, column = source
- * line).  Entries are clamped to +-1.0 in 16.16; see the stability
- * contract above.
+ * line).  Entries are clamped to -65535 .. +65536 in 16.16 (one LSB
+ * short of -1.0 at the bottom, which keeps the int32 reinjection product
+ * from overflowing); see the stability contract above.
  */
 void pion1_fdn_set_matrix(pion1_fdn_t *f, int which, const int32_t *rows);
 

@@ -2,6 +2,7 @@
 
 #include "synth.h"
 
+#include "ramfunc.h"
 #include "sine_amp.h"
 
 /* The 1-bit zero: 50 % density, i.e. "no signal" in the output domain. */
@@ -41,7 +42,7 @@ const uint32_t pion1_synth_env_count =
 /* Voices                                                              */
 /* ------------------------------------------------------------------ */
 
-static void voice_silence(pion1_synth_voice_t *p)
+static void PION1_RAMFUNC(voice_silence)(pion1_synth_voice_t *p)
 {
     p->env = 0;
     p->gate = 0;
@@ -263,7 +264,8 @@ void pion1_synth_set_env_preset(pion1_synth_t *s, uint32_t index)
 
 /* Advance one voice's envelope by one word and return its mixer level,
  * 0..65535.  Level is the envelope scaled by velocity and master. */
-static uint32_t voice_tick(pion1_synth_voice_t *p, uint32_t master)
+static uint32_t PION1_RAMFUNC(voice_tick)(pion1_synth_voice_t *p,
+                                          uint32_t master)
 {
     uint32_t level;
 
@@ -314,7 +316,47 @@ static uint32_t voice_tick(pion1_synth_voice_t *p, uint32_t master)
     return (level * master) >> 16;
 }
 
-uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
+/*
+ * Add one voice's 32 samples for this word into mix[] and advance its
+ * phases by a word.  The phases are copied into locals so they stay in
+ * registers for the loop, and the FM test is hoisted out of it: index 0
+ * runs the plain loop and skips the modulator lookup entirely.
+ */
+static void PION1_RAMFUNC(render_voice)(pion1_synth_voice_t *p,
+                                         int32_t *mix)
+{
+    const int32_t level = (int32_t)p->level;
+    const uint32_t inc = p->increment;
+    uint32_t ph = p->phase;
+    uint32_t b;
+
+    if (p->fm_k != 0u) {
+        const uint32_t k = p->fm_k;
+        const uint32_t fm_inc = p->fm_increment;
+        uint32_t fm_ph = p->fm_phase;
+
+        for (b = 0; b < 32u; b++) {
+            /* Q15 modulator * Q8-ish depth -> phase offset.  The product
+             * wraps modulo 2^32, which is exactly right: the phase domain
+             * is modular, one cycle = 2^32. */
+            uint32_t c = ph + (uint32_t)pion1_sine_amp_at(fm_ph) * k;
+
+            /* Q15 sine * 0..65535 level -> +-32767. */
+            mix[b] += (pion1_sine_amp_at(c) * level) >> 16;
+            ph += inc;
+            fm_ph += fm_inc;
+        }
+        p->fm_phase = fm_ph;
+    } else {
+        for (b = 0; b < 32u; b++) {
+            mix[b] += (pion1_sine_amp_at(ph) * level) >> 16;
+            ph += inc;
+        }
+    }
+    p->phase = ph;
+}
+
+uint32_t PION1_RAMFUNC(pion1_synth_tick)(pion1_synth_t *s, uint32_t master)
 {
     uint32_t i;
     uint32_t word = 0;
@@ -324,6 +366,7 @@ uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
     uint32_t peak = 0;
     int32_t word_mean = 0;
     int32_t wet = s->fdn_on ? s->fdn_wet_prev : 0;
+    int32_t mix[32];
 
     if (!s->enabled) {
         /* The 1-bit zero, not 0: a zero word is full negative DC in the
@@ -406,49 +449,46 @@ uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
     }
 
     /*
-     * Render the word one bit at a time:
-     *   - sum the voices' sine amplitudes, each scaled by its envelope,
-     *     with the carrier phase offset by the FM modulator,
-     *   - attenuate the sum so it peaks at 0.75 of full scale,
-     *   - noise-shape it to one bit.
+     * Render the word in two passes:
+     *   1. each sounding voice adds its 32 sine amplitudes, scaled by its
+     *      envelope and with the carrier phase offset by the FM modulator,
+     *      into mix[];
+     *   2. each bit's sum is attenuated to peak at 0.75 of full scale and
+     *      noise-shaped to one bit.
+     *
+     * Voice-major rather than bit-major on purpose: the M0+ has eight low
+     * registers, and walking all the voices for every bit reloads and
+     * stores every voice's phases 32 times a word.  One voice at a time
+     * keeps its whole state in registers.  The sum is integer, so the
+     * order of the additions does not change a single bit of the output.
      */
     for (b = 0; b < 32u; b++) {
-        int32_t mix = wet;
+        mix[b] = wet;
+    }
+    for (i = 0; i < PION1_SYNTH_VOICES; i++) {
+        pion1_synth_voice_t *p = &s->voice[i];
 
-        for (i = 0; i < PION1_SYNTH_VOICES; i++) {
-            pion1_synth_voice_t *p = &s->voice[i];
-            uint32_t ph;
-            int32_t amp;
-
-            if (p->level == 0u) {
-                continue;
-            }
-
-            ph = p->phase;
-            if (p->fm_k != 0u) {
-                int32_t m = pion1_sine_amp_at(p->fm_phase);
-
-                /* Q15 modulator * Q8-ish depth -> phase offset.  The
-                 * product wraps modulo 2^32, which is exactly right: the
-                 * phase domain is modular, one cycle = 2^32. */
-                ph += (uint32_t)m * p->fm_k;
-                p->fm_phase += p->fm_increment;
-            }
-
-            /* Q15 sine * 0..65535 level -> +-32767. */
-            amp = ((int32_t)pion1_sine_amp[ph >> PION1_SINE_AMP_SHIFT]
-                   * (int32_t)p->level) >> 16;
-            mix += amp;
-            p->phase += p->increment;
+        if (p->level != 0u) {
+            render_voice(p, mix);
         }
+    }
 
-        /* The word's mean feeds the filter (a boxcar lowpass); >> 5 is
-         * the same arithmetic-shift rounding this domain uses everywhere. */
-        mix >>= shift;
-        word_mean += mix;
-        if (pion1_dac_bit(&s->dac, mix)) {
-            word |= 1u << b;
+    {
+        /* The modulator state lives in locals for the word, see dac.h. */
+        int32_t e1 = s->dac.e1;
+        int32_t e2 = s->dac.e2;
+
+        for (b = 0; b < 32u; b++) {
+            int32_t x = mix[b] >> shift;
+
+            /* The word's mean feeds the filter (a boxcar lowpass); >> 5
+             * is the same arithmetic-shift rounding this domain uses
+             * everywhere. */
+            word_mean += x;
+            word |= pion1_dac_step(&e1, &e2, x) << b;
         }
+        s->dac.e1 = e1;
+        s->dac.e2 = e2;
     }
 
     /* One filter step per word.  Its wet output lands in the *next* word:

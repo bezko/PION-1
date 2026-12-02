@@ -7,7 +7,10 @@
  */
 #include "sine_amp.h"
 
-const int16_t pion1_sine_amp[PION1_SINE_AMP_BITS] = {
+#include "ramfunc.h"
+
+/* In RAM on the firmware: it is read twice per voice per output bit. */
+const int16_t PION1_RAMDATA(pion1_sine_amp)[PION1_SINE_AMP_BITS] = {
          0,    201,    402,    603,    804,   1005,   1206,   1407,
       1608,   1809,   2009,   2210,   2410,   2611,   2811,   3012,
       3212,   3412,   3612,   3811,   4011,   4210,   4410,   4609,

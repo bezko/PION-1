@@ -1,7 +1,7 @@
 /*
  * PION/1 -- MIDI note table.   GENERATED FILE, DO NOT EDIT.
  *
- * Regenerate with:  python3 tools/gen_note_table.py > src/synth_table.c
+ * Regenerate with:  python3 tools/gen_note_table.py
  *
  * Phase increment per bit at the 500 kHz bit rate, for a 32-bit phase
  * accumulator where one cycle is 2^32:

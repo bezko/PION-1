@@ -2,6 +2,7 @@
 
 #include "fdn.h"
 
+#include "ramfunc.h"
 #include "sine_amp.h"
 
 /* Wet defaults: the network is armed but neutral.  Wet off means the
@@ -91,6 +92,7 @@ void pion1_fdn_init(pion1_fdn_t *f)
     }
     f->morph = 0u;
     f->relerp_left = PION1_FDN_RELERP_WORDS;
+    f->mat_pos = 0u;    /* the copy above is exactly the lerp at 0 */
 
     f->lfo_phase = 0u;
     f->lfo_increment = PION1_FDN_DEFAULT_LFO_INC;
@@ -122,14 +124,21 @@ void pion1_fdn_set_matrix(pion1_fdn_t *f, int which, const int32_t *rows)
         for (j = 0; j < PION1_FDN_LINES; j++) {
             int32_t c = rows[i * PION1_FDN_LINES + j];
 
+            /* One short of -1.0 at the bottom: lines saturate to int16,
+             * so a tap can be -32768, and -65536 * -32768 = 2^31 would
+             * overflow the int32 reinjection product.  -65535 * -32768
+             * fits, and the lerp never leaves the range of its endpoints. */
             if (c > PION1_FDN_MAT_MAX) {
                 c = PION1_FDN_MAT_MAX;
-            } else if (c < -PION1_FDN_MAT_MAX) {
-                c = -PION1_FDN_MAT_MAX;
+            } else if (c < -(PION1_FDN_MAT_MAX - 1)) {
+                c = -(PION1_FDN_MAT_MAX - 1);
             }
             dst[i][j] = c;
         }
     }
+    /* An endpoint moved, so the live matrix is out of date even if the
+     * morph position is not: the next relerp must not be skipped. */
+    f->mat_pos = PION1_FDN_MAT_STALE;
 }
 
 void pion1_fdn_set_taps(pion1_fdn_t *f, const uint32_t *taps_q8)
@@ -239,7 +248,7 @@ void pion1_fdn_set_wet(pion1_fdn_t *f, uint32_t wet)
  * The lerp is done in 64 bits: the endpoints span +-1.0 in 16.16 and the
  * position spans 16 bits, so the product needs 48 bits before the shift.
  */
-static void relerp_matrix(pion1_fdn_t *f)
+static void PION1_RAMFUNC(relerp_matrix)(pion1_fdn_t *f)
 {
     int32_t lfo = pion1_sine_amp_at(f->lfo_phase);
     int32_t excursion = (lfo * (int32_t)f->lfo_depth) >> 15;
@@ -253,6 +262,16 @@ static void relerp_matrix(pion1_fdn_t *f)
         m = 65535;
     }
 
+    /* The lerp is a pure function of the endpoints and the position, so
+     * an unchanged position means an unchanged matrix.  That is the usual
+     * case -- with the LFO off the position only moves when the console
+     * does -- and it saves 64 64-bit multiplies, which the M0+ does in
+     * software, every 16th word. */
+    if ((uint32_t)m == f->mat_pos) {
+        return;
+    }
+    f->mat_pos = (uint32_t)m;
+
     for (i = 0; i < PION1_FDN_LINES; i++) {
         for (j = 0; j < PION1_FDN_LINES; j++) {
             int32_t a = f->mat_a[i][j];
@@ -263,7 +282,7 @@ static void relerp_matrix(pion1_fdn_t *f)
     }
 }
 
-int32_t pion1_fdn_tick(pion1_fdn_t *f, int32_t x)
+int32_t PION1_RAMFUNC(pion1_fdn_tick)(pion1_fdn_t *f, int32_t x)
 {
     int32_t s[PION1_FDN_LINES];
     int32_t out = 0;
@@ -308,8 +327,9 @@ int32_t pion1_fdn_tick(pion1_fdn_t *f, int32_t x)
 
     /* --- write: the input plus the matrix reinjection of this word's
      * taps, one new sample per line.  Coefficients are clamped to
-     * +-1.0 in 16.16 and samples to +-32767, so each term fits 31 bits
-     * and the row sum fits int32 with room for the input.
+     * -65535 .. +65536 in 16.16 and samples to int16, so each product
+     * fits int32 and, after the shift, the row sum fits with room for
+     * the input.
      *
      * The reinjection product truncates toward zero, on purpose: an
      * arithmetic shift floors toward -infinity, and a line settling

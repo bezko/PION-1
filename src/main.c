@@ -105,9 +105,22 @@ static volatile uint32_t g_midi_events;
  * Written by core 1, read by core 0 to report, so it only ever needs to be
  * a single aligned 32-bit word.  Non-zero means the audio core is behind
  * the DMA and audio is being dropped -- the one failure mode that sounds
- * like "nothing is playing".
+ * like "nothing is playing".  It is a late signal: the ring only reads as
+ * full once the DMA has lapped the writer, i.e. after stale audio played.
  */
 static volatile uint32_t g_drop_words;
+
+/*
+ * The early signal: how close core 1 runs to its deadline.  g_render_max_us
+ * is the worst time spent on one word (the budget is 64 us) and
+ * g_fill_min the lowest ring fill seen before a push (the prefill is half
+ * the ring; near zero means an underrun is close).  Both are written by
+ * core 1 only.  Core 0 asks for a fresh window by bumping
+ * g_stats_reset_req, so neither core ever writes the other's variable.
+ */
+static volatile uint32_t g_render_max_us;
+static volatile uint32_t g_fill_min = 0xFFFFFFFFu;
+static volatile uint32_t g_stats_reset_req;
 
 /*
  * Diagnostic test tone.
@@ -225,16 +238,24 @@ static void core1_main(void)
     uint32_t fdn_wet_applied = 0xFFFFFFFFu;
     uint32_t fdn_lfo_applied = 0xFFFFFFFFu;
     uint32_t fdn_env_applied = 0xFFFFFFFFu;
+    uint32_t stats_reset_seen = g_stats_reset_req;
 
     pion1_dac_init(&tone_dac);
 
     while (1) {
-        const uint32_t *p = pion1_params_read();
+        const uint32_t *p;
         uint32_t word;
-        uint32_t tone_mode = g_test_tone;
+        uint32_t tone_mode;
+        uint32_t t_start;
 
         next = delayed_by_us(next, word_period_us);
         sleep_until(next);
+        t_start = time_us_32();
+
+        /* Read the settings after the sleep, not before: otherwise every
+         * word renders with parameters one word old. */
+        p = pion1_params_read();
+        tone_mode = g_test_tone;
 
         /*
          * Drain note events.  Done in both modes so a test tone never
@@ -393,6 +414,23 @@ static void core1_main(void)
             word = pion1_synth_tick(&g_synth, p[PION1_P_MASTER]);
         }
 
+        {
+            uint32_t fill = pion1_playback_fill_words();
+            uint32_t took = time_us_32() - t_start;
+
+            if (g_stats_reset_req != stats_reset_seen) {
+                stats_reset_seen = g_stats_reset_req;
+                g_render_max_us = 0u;
+                g_fill_min = 0xFFFFFFFFu;
+            }
+            if (took > g_render_max_us) {
+                g_render_max_us = took;
+            }
+            if (fill < g_fill_min) {
+                g_fill_min = fill;
+            }
+        }
+
         if (!pion1_playback_push(word)) {
             /*
              * The ring is full: the DMA is behind.  Pushing a silence word
@@ -452,6 +490,14 @@ static void print_status(void)
            (unsigned long)(g_fdn_wet * 100u / 65536u),
            (unsigned long)(g_fdn_lfo_depth * 100u / 32768u),
            g_fdn_env_fade ? "fade" : "static");
+
+    /* Worst case since the previous status line, then start a new window. */
+    printf("core1: render max=%lu/%lu us, ring fill min=%lu/%u\n",
+           (unsigned long)g_render_max_us,
+           (unsigned long)(1000000u / PION1_WORDS_PER_SEC),
+           (unsigned long)(g_fill_min == 0xFFFFFFFFu ? 0u : g_fill_min),
+           (unsigned)(PION1_PLAYBACK_WORDS - 1u));
+    g_stats_reset_req = g_stats_reset_req + 1u;
 }
 
 /*

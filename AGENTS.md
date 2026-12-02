@@ -67,9 +67,8 @@ python3 tools/gen_sine_table.py              # src/dsp/sine_table.c (bench)
 python3 tools/gen_note_table.py              # src/synth_table.c
 ```
 
-`gen_sine_amp.py --check` and `gen_sine_table.py --check` must pass; CI runs
-both.  The test suite also checks that `src/synth_table.c` matches
-`gen_note_table.py` (the table is exact integer arithmetic).
+`gen_sine_amp.py --check`, `gen_sine_table.py --check` and
+`gen_note_table.py --check` must pass; CI runs all three.
 
 ### Listen without hardware
 

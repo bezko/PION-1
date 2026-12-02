@@ -66,6 +66,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     PION1_VERSION="${PION1_VERSION}"
+    # Puts the audio core's hot path in RAM (src/dsp/ramfunc.h).  Only the
+    # firmware defines it; the host builds compile the same files without.
+    PION1_FIRMWARE=1
 )
 
 # ---------------------------------------------------------------------------

@@ -90,7 +90,10 @@ def render_source(vals):
  */
 #include "sine_amp.h"
 
-const int16_t pion1_sine_amp[PION1_SINE_AMP_BITS] = {
+#include "ramfunc.h"
+
+/* In RAM on the firmware: it is read twice per voice per output bit. */
+const int16_t PION1_RAMDATA(pion1_sine_amp)[PION1_SINE_AMP_BITS] = {
 %s
 };
 

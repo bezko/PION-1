@@ -52,13 +52,50 @@ typedef struct {
 void pion1_dac_init(pion1_dac_t *d);
 
 /*
+ * One modulator step on loop state held by the caller, returning the bit.
+ *
+ * This is the whole modulator; pion1_dac_bit() is a wrapper.  It is
+ * inline, and takes the state as two locals' addresses rather than the
+ * struct, because the synth runs it 32 times per word in the audio core's
+ * innermost loop: out of line, the call and the reload of every voice's
+ * state around it cost more than the arithmetic.
+ *
+ * The coefficients (2, -1) are the binomial ones: they give two zeros at
+ * DC in the noise transfer function, i.e. 12 dB/octave of noise shaping
+ * above the audio band.  The integrators are not saturated: clamping the
+ * input to +-PION1_DAC_MAX_INPUT is what keeps the loop stable, and with
+ * a stable loop they stay within a few times full scale.
+ */
+static inline uint32_t pion1_dac_step(int32_t *e1, int32_t *e2, int32_t x)
+{
+    int32_t v;
+    int32_t q;
+
+    if (x > PION1_DAC_MAX_INPUT) {
+        x = PION1_DAC_MAX_INPUT;
+    } else if (x < -PION1_DAC_MAX_INPUT) {
+        x = -PION1_DAC_MAX_INPUT;
+    }
+
+    v = x + 2 * *e1 - *e2;
+    q = (v >= 0) ? PION1_DAC_FULL : -PION1_DAC_FULL;
+    *e2 = *e1;
+    *e1 = v - q;
+
+    return (v >= 0) ? 1u : 0u;
+}
+
+/*
  * Modulate one sample and return one bit.
  *
  * `x` is the summed voice amplitude in Q15-ish units: 0 is silence,
  * +-PION1_DAC_FULL would be a full-scale square wave.  Values outside
  * +-PION1_DAC_MAX_INPUT are clamped, which keeps the loop stable.
  */
-uint32_t pion1_dac_bit(pion1_dac_t *d, int32_t x);
+static inline uint32_t pion1_dac_bit(pion1_dac_t *d, int32_t x)
+{
+    return pion1_dac_step(&d->e1, &d->e2, x);
+}
 
 /*
  * Modulate `n` samples (n <= 32) and pack them into one output word,

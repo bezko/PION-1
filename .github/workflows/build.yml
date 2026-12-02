@@ -72,10 +72,11 @@ jobs:
           cmake --build tests/build -j
           ctest --test-dir tests/build --output-on-failure
 
-      - name: Verify the generated sine tables
+      - name: Verify the generated tables
         run: |
           python3 tools/gen_sine_table.py --check
           python3 tools/gen_sine_amp.py --check
+          python3 tools/gen_note_table.py --check
 
   docs:
     name: github pages

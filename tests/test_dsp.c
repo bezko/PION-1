@@ -1669,6 +1669,37 @@ static void test_fdn(void)
     CHECK(f.env_gain[0] == 32768 && f.env_left[0] == 15625u,
           "retrigger restarts the ramp from the stored start");
 
+    /* --- the relerp is skipped only while nothing has changed ---
+     *
+     * With the LFO off the morph position never moves, so the relerp
+     * skips its work; a new endpoint must still reach the live matrix. */
+    pion1_fdn_init(&f);
+    for (i = 0; i < 2u * PION1_FDN_RELERP_WORDS; i++) {
+        (void)pion1_fdn_tick(&f, 0);
+    }
+    CHECK(f.mat[0][0] == 39321, "the live matrix starts at endpoint A");
+    for (i = 0; i < 64u; i++) {
+        zero_mat[i] = 0;
+    }
+    pion1_fdn_set_matrix(&f, 0, zero_mat);
+    for (i = 0; i < PION1_FDN_RELERP_WORDS; i++) {
+        (void)pion1_fdn_tick(&f, 0);
+    }
+    CHECK(f.mat[0][0] == 0,
+          "a new endpoint reaches the live matrix at an unchanged morph "
+          "(got %ld)", (long)f.mat[0][0]);
+
+    /* --- the reinjection product cannot overflow ---
+     *
+     * -1.0 is clamped one LSB short, because a line saturated at -32768
+     * times -65536 would be 2^31. */
+    for (i = 0; i < 64u; i++) {
+        zero_mat[i] = -65536;
+    }
+    pion1_fdn_set_matrix(&f, 0, zero_mat);
+    CHECK(f.mat_a[3][5] == -65535,
+          "-1.0 is clamped to -65535 (got %ld)", (long)f.mat_a[3][5]);
+
     /* --- through the synth: a released note rings out to true silence --- */
     {
         static pion1_synth_t s;
