@@ -13,6 +13,7 @@ set(PION1_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
 
 set(PION1_SYNTH_SOURCES
     ${PION1_ROOT}/src/dsp/dac.c
+    ${PION1_ROOT}/src/dsp/fdn.c
     ${PION1_ROOT}/src/dsp/sine_amp.c
     ${PION1_ROOT}/src/synth.c
     ${PION1_ROOT}/src/synth_table.c
@@ -26,6 +27,7 @@ add_executable(test_dsp
     ${PION1_ROOT}/src/dsp/resample.c
     ${PION1_ROOT}/src/dsp/sine_table.c
     ${PION1_ROOT}/src/dsp/voices.c
+    ${PION1_ROOT}/src/dsp/fdn.c
     ${PION1_ROOT}/src/midi.c
     ${PION1_ROOT}/src/params.c
 )

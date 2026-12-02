@@ -42,6 +42,7 @@
 #include <stdint.h>
 
 #include "dac.h"
+#include "fdn.h"
 
 /* Voices in the bank.  Small on purpose: every voice costs two sine
  * lookups per output bit on the audio core. */
@@ -108,6 +109,13 @@ typedef struct {
     uint32_t attack_step;
     uint32_t decay_mul;
     uint32_t release_shift;
+
+    /* Word-rate morphing filter (see fdn.h).  Runs on the summed voice
+     * mix once per word; fdn_wet_prev is the previous word's wet output,
+     * injected as a constant across the current word's 32 bits. */
+    pion1_fdn_t fdn;
+    int32_t fdn_wet_prev;
+    uint32_t fdn_on;        /* 0 = the filter is bypassed */
 } pion1_synth_t;
 
 /* Set up the bank, silent: slow envelope, FM on at ratio 1, index 0.35. */
@@ -147,6 +155,12 @@ void pion1_synth_set_env(pion1_synth_t *s, uint32_t attack_words,
                          uint32_t attack_step, uint32_t decay_mul,
                          uint32_t release_shift);
 void pion1_synth_set_env_preset(pion1_synth_t *s, uint32_t index);
+
+/*
+ * The morphing filter's per-line tap envelopes retrigger on every
+ * note_on, so each note re-excites the filter.  With the default
+ * static preset this is a no-op.
+ */
 
 /*
  * Render the next output word and advance every voice by one word (64 us).

@@ -57,6 +57,24 @@ static volatile uint32_t g_fm_ratio = 1u;
 static volatile uint32_t g_fm_index_q8 = 90u;   /* 0.35 cycles */
 static volatile uint32_t g_env_mode = PION1_SYNTH_ENV_SLOW;
 
+/*
+ * Morphing-filter settings owned by the console, applied on the audio
+ * core like the FM settings above.  Defaults mirror pion1_fdn_init():
+ * the filter is armed but neutral until the console turns it up.
+ */
+static volatile uint32_t g_fdn_morph;        /* 0..65535, matrix A -> B */
+static volatile uint32_t g_fdn_wet;          /* 0..65535 */
+static volatile uint32_t g_fdn_lfo_depth;    /* 0..32768 excursion */
+static volatile uint32_t g_fdn_env_fade;     /* 0 static, 1 fade preset */
+
+/* LFO rate in phase steps per word (~0.6 Hz at the word rate). */
+#define PION1_FDN_LFO_INC 16536u
+
+/* 'y' cycles the LFO excursion through these, in Q15-scaled fractions. */
+static const uint32_t k_fdn_lfo_steps[] = { 0u, 8192u, 16384u, 32768u };
+#define PION1_N_FDN_LFO \
+    ((uint32_t)(sizeof(k_fdn_lfo_steps) / sizeof(k_fdn_lfo_steps[0])))
+
 /* FM index presets, in Q8 cycles.  0 turns the modulator off. */
 static const uint32_t k_fm_index_steps[] = { 0u, 32u, 64u, 90u, 128u, 192u, 256u };
 #define PION1_N_FM_INDEX \
@@ -203,6 +221,10 @@ static void core1_main(void)
     uint32_t fm_ratio_applied = 0xFFFFFFFFu;
     uint32_t fm_index_applied = 0xFFFFFFFFu;
     uint32_t env_applied = 0xFFFFFFFFu;
+    uint32_t fdn_morph_applied = 0xFFFFFFFFu;
+    uint32_t fdn_wet_applied = 0xFFFFFFFFu;
+    uint32_t fdn_lfo_applied = 0xFFFFFFFFu;
+    uint32_t fdn_env_applied = 0xFFFFFFFFu;
 
     pion1_dac_init(&tone_dac);
 
@@ -343,6 +365,30 @@ static void core1_main(void)
                 pion1_synth_set_transpose(&g_synth, transpose_applied);
             }
 
+            /*
+             * The morphing filter's console settings, applied the same
+             * way: on the core that owns the network, one word at a time.
+             */
+            if (g_fdn_morph != fdn_morph_applied) {
+                fdn_morph_applied = g_fdn_morph;
+                pion1_fdn_set_morph(&g_synth.fdn, fdn_morph_applied);
+            }
+            if (g_fdn_wet != fdn_wet_applied) {
+                fdn_wet_applied = g_fdn_wet;
+                pion1_fdn_set_wet(&g_synth.fdn, fdn_wet_applied);
+            }
+            if (g_fdn_lfo_depth != fdn_lfo_applied) {
+                fdn_lfo_applied = g_fdn_lfo_depth;
+                pion1_fdn_set_lfo(&g_synth.fdn, PION1_FDN_LFO_INC,
+                                  fdn_lfo_applied);
+            }
+            if (g_fdn_env_fade != fdn_env_applied) {
+                fdn_env_applied = g_fdn_env_fade;
+                pion1_fdn_set_env_preset(
+                    &g_synth.fdn, fdn_env_applied ? PION1_FDN_ENV_FADE
+                                                  : PION1_FDN_ENV_STATIC);
+            }
+
             pion1_synth_set_enabled(&g_synth, p[PION1_P_SYNTH_ON] != 0u);
             word = pion1_synth_tick(&g_synth, p[PION1_P_MASTER]);
         }
@@ -401,6 +447,11 @@ static void print_status(void)
            (unsigned long)g_drop_words,
            (unsigned long)g_midi_events,
            (unsigned long)pion1_midi_dropped());
+    printf("fdn: morph=%lu%% wet=%lu%% lfo=%lu%% env=%s\n",
+           (unsigned long)(g_fdn_morph * 100u / 65536u),
+           (unsigned long)(g_fdn_wet * 100u / 65536u),
+           (unsigned long)(g_fdn_lfo_depth * 100u / 32768u),
+           g_fdn_env_fade ? "fade" : "static");
 }
 
 /*
@@ -433,9 +484,9 @@ static void announce(void)
     printf("output: GP%u (level: whatever is wired to it)\n",
            (unsigned)PION1_PIN_PLAYBACK_OUT);
 #endif
-    printf("keys: m=mute t=440Hz g=sweep l=pitch-ladder o=transpose "
-           "4=4kHz f=fm-index r=fm-ratio e=envelope +/-=master "
-           "v=verify-pad h=help q=quit\n");
+    printf("keys: m=mute t=440Hz g=sweep l=pic ladder o=transpose 4=4kHz "
+           "f=fm-index r=fm-ratio e=envelope i/d=filter-morph j/k=filter-wet "
+           "y=filter-lfo x=filter-env +/-=master v=verify-pad h=help q=quit\n");
     print_status();
 }
 
@@ -720,6 +771,53 @@ int main(void)
                 case 'e':
                     g_env_mode = (g_env_mode + 1u) % pion1_synth_env_count;
                     printf("envelope: %s\n", pion1_synth_envs[g_env_mode].name);
+                    break;
+                case 'i':
+                    g_fdn_morph = (g_fdn_morph > 65535u - 8192u)
+                        ? 65535u : g_fdn_morph + 8192u;
+                    printf("filter morph: %lu%% (%s)\n",
+                           (unsigned long)(g_fdn_morph * 100u / 65536u),
+                           g_fdn_morph == 0u ? "resonators"
+                                             : (g_fdn_morph == 65535u
+                                                    ? "diffuse" : ""));
+                    break;
+                case 'd':
+                    g_fdn_morph = (g_fdn_morph > 8192u)
+                        ? g_fdn_morph - 8192u : 0u;
+                    printf("filter morph: %lu%%\n",
+                           (unsigned long)(g_fdn_morph * 100u / 65536u));
+                    break;
+                case 'k':
+                    g_fdn_wet = (g_fdn_wet > 65536u - 8192u)
+                        ? 65536u : g_fdn_wet + 8192u;
+                    printf("filter wet: %lu%%\n",
+                           (unsigned long)(g_fdn_wet * 100u / 65536u));
+                    break;
+                case 'j':
+                    g_fdn_wet = (g_fdn_wet > 8192u)
+                        ? g_fdn_wet - 8192u : 0u;
+                    printf("filter wet: %lu%%\n",
+                           (unsigned long)(g_fdn_wet * 100u / 65536u));
+                    break;
+                case 'y': {
+                    uint32_t n = PION1_N_FDN_LFO;
+                    uint32_t cur = 0u;
+                    uint32_t t;
+
+                    for (t = 0; t < n; t++) {
+                        if (k_fdn_lfo_steps[t] == g_fdn_lfo_depth) {
+                            cur = t;
+                        }
+                    }
+                    g_fdn_lfo_depth = k_fdn_lfo_steps[(cur + 1u) % n];
+                    printf("filter lfo: %lu%% excursion\n",
+                           (unsigned long)(g_fdn_lfo_depth * 100u / 32768u));
+                    break;
+                }
+                case 'x':
+                    g_fdn_env_fade = g_fdn_env_fade ? 0u : 1u;
+                    printf("filter envelopes: %s (retriggered per note)\n",
+                           g_fdn_env_fade ? "fade over 1 s" : "static");
                     break;
                 case 'v':
                     verify_output_pin();

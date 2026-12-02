@@ -32,6 +32,7 @@
 #include "resample.h"
 #include "voices.h"
 #include "synth.h"
+#include "fdn.h"
 #include "midi.h"
 #include "params.h"
 
@@ -1536,6 +1537,161 @@ static void test_params(void)
           "an out-of-range index reads back as zero");
 }
 
+static void test_fdn(void)
+{
+    static pion1_fdn_t f;
+    int32_t zero_mat[64];
+    int32_t out;
+    uint32_t i;
+
+    SECTION("fdn");
+
+    /* --- silence in, silence out --- */
+    pion1_fdn_init(&f);
+    for (i = 0; i < 100u; i++) {
+        CHECK(pion1_fdn_tick(&f, 0) == 0, "an empty network is silent");
+    }
+
+    /* --- pure delay: zero matrix, unity envelopes, full wet, one tap ---
+     *
+     * With no reinjection each line just carries the input, so the tick
+     * is a fractional delay of x scaled by the envelope and wet. */
+    for (i = 0; i < 64u; i++) {
+        zero_mat[i] = 0;
+    }
+    pion1_fdn_set_matrix(&f, 0, zero_mat);
+    pion1_fdn_set_matrix(&f, 1, zero_mat);
+    pion1_fdn_set_morph(&f, 65535u);
+    pion1_fdn_set_wet(&f, 65536u);
+    {
+        uint32_t taps[PION1_FDN_LINES];
+
+        for (i = 0; i < PION1_FDN_LINES; i++) {
+            taps[i] = (i == 0u) ? (2u * 256u) : (1u * 256u);
+            pion1_fdn_set_env(&f, i, 0, 0u, 0);   /* mute every other tap */
+        }
+        pion1_fdn_set_env(&f, 0, 32768, 0u, 32768);  /* unity on line 0 */
+        pion1_fdn_set_taps(&f, taps);
+    }
+    /* One impulse, then silence: it must come back two words later.
+     * A 2-word tap reads the slot written two iterations ago, and the
+     * write happens after the read, so the echo is on the *third* tick
+     * after the impulse word. */
+    for (i = 0; i < 18u; i++) {
+        (void)pion1_fdn_tick(&f, 0);   /* flush: the relerp must see the zero matrices */
+    }
+    out = pion1_fdn_tick(&f, 10000);   /* the impulse word */
+    CHECK(out == 0, "the impulse is still in the line (word 0)");
+    out = pion1_fdn_tick(&f, 0);
+    CHECK(out == 0, "... and still one word out (word 1)");
+    out = pion1_fdn_tick(&f, 0);
+    CHECK(out == 10000, "a 2-word tap delays by two words (got %ld)",
+          (long)out);
+    out = pion1_fdn_tick(&f, 0);
+    CHECK(out == 0, "and it is gone again (word 3)");
+
+    /* --- per-line one-stage envelope, start < 0, end < 0 ---
+     *
+     * Line 0's gain ramps from -1 to +1 over 100 words; the echo of an
+     * impulse must come back inverted, and the ramp must land exactly
+     * on its end value. */
+    pion1_fdn_set_env(&f, 0, -32767, 100u, 32767);
+    (void)pion1_fdn_tick(&f, 20000);      /* the impulse word */
+    (void)pion1_fdn_tick(&f, 0);
+    out = pion1_fdn_tick(&f, 0);           /* the echo, gain still near start */
+    CHECK(out < 0 && out > -20000,
+          "a negative-start envelope inverts the tap (got %ld)",
+          (long)out);
+    for (i = 0; i < 98u; i++) {
+        (void)pion1_fdn_tick(&f, 0);      /* run the ramp to its last word */
+    }
+    CHECK(f.env_gain[0] == 32767,
+          "the envelope lands exactly on its end value (got %ld)",
+          (long)f.env_gain[0]);
+
+    /* --- morph: A (diagonal) vs B (Hadamard), constant input ---
+     *
+     * At morph 0 the steady line value is x / (1 - 0.6) = 2.5x; the
+     * single active tap reads the line, so the wet output settles at
+     * 2.5x.  B is a contraction too, so morphing must stay bounded
+     * everywhere. */
+    pion1_fdn_init(&f);
+    pion1_fdn_set_wet(&f, 65536u);
+    for (i = 1; i < PION1_FDN_LINES; i++) {
+        pion1_fdn_set_env(&f, i, 0, 0u, 0);   /* one active tap is enough */
+    }
+    for (i = 0; i < 3000u; i++) {
+        (void)pion1_fdn_tick(&f, 10000);
+    }
+    out = pion1_fdn_tick(&f, 10000);
+    CHECK(out > 20000 && out < 30000,
+          "morph A settles at x/(1-0.6) (got %ld)", (long)out);
+
+    pion1_fdn_set_morph(&f, 65535u);
+    for (i = 0; i < 3000u; i++) {
+        (void)pion1_fdn_tick(&f, 10000);
+    }
+    out = pion1_fdn_tick(&f, 10000);
+    CHECK(out > 0 && out < 32768,
+          "morph B is a contraction, the loop stays bounded (got %ld)",
+          (long)out);
+
+    /* --- shared LFO on the morph, long-run boundedness --- */
+    pion1_fdn_set_lfo(&f, 16536u, 32768u);
+    {
+        int32_t lo = 0;
+        int32_t hi = 0;
+
+        for (i = 0; i < 40000u; i++) {
+            out = pion1_fdn_tick(&f, 10000);
+            if (out < lo) {
+                lo = out;
+            }
+            if (out > hi) {
+                hi = out;
+            }
+        }
+        CHECK(lo >= -32768 && hi < 32768,
+              "the auto-morphing network stays bounded (lo %ld, hi %ld)",
+              (long)lo, (long)hi);
+    }
+
+    /* --- envelope preset + retrigger --- */
+    pion1_fdn_init(&f);
+    pion1_fdn_set_env_preset(&f, PION1_FDN_ENV_FADE);
+    CHECK(f.env_words[0] == 15625u && f.env_start[0] == 32768 &&
+              f.env_end[0] == 0,
+          "the fade preset ramps from unity to zero over 1 s");
+    f.env_left[0] = 1u;
+    (void)pion1_fdn_tick(&f, 0);
+    CHECK(f.env_gain[0] == 0u, "a finished envelope snaps to its end");
+    pion1_fdn_retrigger_envs(&f);
+    CHECK(f.env_gain[0] == 32768 && f.env_left[0] == 15625u,
+          "retrigger restarts the ramp from the stored start");
+
+    /* --- through the synth: a released note rings out to true silence --- */
+    {
+        static pion1_synth_t s;
+        uint32_t any_words = 0u;
+
+        pion1_synth_init(&s);
+        pion1_fdn_set_wet(&s.fdn, 40000u);
+        pion1_synth_note_on(&s, 69);
+        for (i = 0; i < 3000u; i++) {
+            if (pion1_synth_tick(&s, 65535u) != 0x55555555u) {
+                any_words++;
+            }
+        }
+        CHECK(any_words > 2000u, "a wet note is not silence");
+        pion1_synth_note_off(&s, 69);
+        for (i = 0; i < 80000u; i++) {
+            (void)pion1_synth_tick(&s, 65535u);
+        }
+        CHECK(pion1_synth_tick(&s, 65535u) == 0x55555555u,
+              "the filter rings out to the exact 1-bit zero");
+    }
+}
+
 int main(void)
 {
     printf("PION/1 DSP test suite\n");
@@ -1555,6 +1711,7 @@ int main(void)
     test_midi_running_status();
     test_midi_system_common();
     test_params();
+    test_fdn();
 
     printf("\n---------------------\n");
     printf("%d checks, %d failures\n", g_checks, g_failures);

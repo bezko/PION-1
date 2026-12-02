@@ -449,7 +449,9 @@ this for you; a raw `cat`/`open()` does not.
 
 The console accepts `m` (mute/unmute), `+`/`-` (master level), `f` (FM index,
 cycles 0 → 0.12 → 0.25 → 0.35 → 0.50 → 0.75 → 1.00), `r` (FM ratio 1:1 … 4:1),
-`e` (envelope: slow → pluck → pad), `o`/`4` (transpose at note start), `t`/`g`/`l`
+`e` (envelope: slow → pluck → pad), `o`/`4` (transpose at note start), `i`/`d`
+(filter morph: resonators → diffuse), `j`/`k` (filter wet), `y` (filter LFO
+excursion), `x` (filter envelopes: static ↔ fade-on-note), `t`/`g`/`l`
 (test tones), `v` (verify the output pad), `h` (banner) and `q` (quit).
 There is no buzzer driver: GP15 belongs to the playback PIO state machine,
 and `b`/`p` only print a reminder.

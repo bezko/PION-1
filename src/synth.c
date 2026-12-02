@@ -121,6 +121,10 @@ void pion1_synth_note_on(pion1_synth_t *s, uint8_t pitch)
         p = voice_alloc(s);
     }
     voice_start(s, p, pitch);
+
+    /* A note re-excites the filter's tap envelopes (a no-op with the
+     * default static preset). */
+    pion1_fdn_retrigger_envs(&s->fdn);
 }
 
 void pion1_synth_note_off(pion1_synth_t *s, uint8_t pitch)
@@ -176,6 +180,11 @@ void pion1_synth_init(pion1_synth_t *s)
 
     s->enabled = 1;
     s->transpose = 0;
+
+    /* Morphing filter: armed but neutral (wet off, static envelopes). */
+    pion1_fdn_init(&s->fdn);
+    s->fdn_wet_prev = 0;
+    s->fdn_on = 1u;
 
     /* Default sound: slow envelope, FM at ratio 1, index 0.35. */
     pion1_synth_set_env_preset(s, PION1_SYNTH_ENV_SLOW);
@@ -311,9 +320,10 @@ uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
     uint32_t word = 0;
     uint32_t b;
     uint32_t any = 0;
-    uint32_t n_active = 0;
     uint32_t shift;
     uint32_t peak = 0;
+    int32_t word_mean = 0;
+    int32_t wet = s->fdn_on ? s->fdn_wet_prev : 0;
 
     if (!s->enabled) {
         /* The 1-bit zero, not 0: a zero word is full negative DC in the
@@ -329,38 +339,70 @@ uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
         p->level = voice_tick(p, master);
         if (p->level != 0u) {
             /* Largest amplitude this voice's sine can reach: Q15 sine
-             * scaled by the level. */
+             * scaled by the level.  Summed over voices (not the max),
+             * because the headroom question is about what they reach
+             * together. */
             uint32_t a = (32767u * p->level) >> 16;
 
             any = 1u;
-            n_active++;
-            if (a > peak) {
-                peak = a;
-            }
+            peak += a;
         }
     }
 
     if (!any) {
-        /* Nothing sounding: emit the 1-bit zero and reset the modulator,
-         * so silence is exactly 0x55555555 and the next note starts from a
-         * known state. */
+        /*
+         * Nothing sounding, but the filter may still be ringing.  Keep
+         * ticking it so a released chord tails off into silence instead
+         * of freezing; true silence is still the 1-bit zero with the
+         * modulator reset.
+         */
+        if (s->fdn_on) {
+            int32_t v = pion1_fdn_tick(&s->fdn, 0);
+
+            s->fdn_wet_prev = v;
+            if (v != 0) {
+                uint32_t b2;
+                int32_t av = (v < 0) ? -v : v;
+
+                /* This word carries only the wet signal, so it can be
+                 * scaled to the modulator's stable input on its own. */
+                while (av > 24575) {
+                    v >>= 1;
+                    av >>= 1;
+                }
+                for (b2 = 0; b2 < 32u; b2++) {
+                    if (pion1_dac_bit(&s->dac, v)) {
+                        word |= 1u << b2;
+                    }
+                }
+                return word;
+            }
+        } else {
+            s->fdn_wet_prev = 0;
+        }
+
+        /* Nothing sounding and the filter is quiet: emit the 1-bit zero
+         * and reset the modulator, so silence is exactly 0x55555555 and
+         * the next note starts from a known state. */
         pion1_dac_init(&s->dac);
         return PION1_IDLE_WORD;
     }
 
     /*
-     * Headroom from what the voices can actually reach, not from their
-     * count alone: the modulator input must stay within
-     * +-PION1_DAC_MAX_INPUT (24576).  A single note peaks at 0.73 of full
-     * scale, so only a sum that would actually exceed the limit is
-     * attenuated.
+     * Headroom from what the voices can actually reach plus the filter's
+     * wet contribution (it is added to every bit of this word), not from
+     * the voice count alone: the modulator input must stay within
+     * +-PION1_DAC_MAX_INPUT (24576).  The shift is derived, so only a
+     * sum that would actually exceed the limit is attenuated.
      */
-    if (n_active >= 3u) {
-        shift = 2u;
-    } else if (n_active == 2u) {
-        shift = (peak <= 24575u) ? 1u : 2u;
-    } else {
-        shift = (peak <= 24575u) ? 0u : 1u;
+    {
+        uint32_t p = peak + (uint32_t)((wet < 0) ? -wet : wet);
+
+        shift = 0u;
+        while (p > 24575u) {
+            p >>= 1;
+            shift++;
+        }
     }
 
     /*
@@ -371,7 +413,7 @@ uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
      *   - noise-shape it to one bit.
      */
     for (b = 0; b < 32u; b++) {
-        int32_t mix = 0;
+        int32_t mix = wet;
 
         for (i = 0; i < PION1_SYNTH_VOICES; i++) {
             pion1_synth_voice_t *p = &s->voice[i];
@@ -400,11 +442,19 @@ uint32_t pion1_synth_tick(pion1_synth_t *s, uint32_t master)
             p->phase += p->increment;
         }
 
+        /* The word's mean feeds the filter (a boxcar lowpass); >> 5 is
+         * the same arithmetic-shift rounding this domain uses everywhere. */
         mix >>= shift;
+        word_mean += mix;
         if (pion1_dac_bit(&s->dac, mix)) {
             word |= 1u << b;
         }
     }
+
+    /* One filter step per word.  Its wet output lands in the *next* word:
+     * one word of latency in a delay network is on-brand. */
+    s->fdn_wet_prev = s->fdn_on ? pion1_fdn_tick(&s->fdn, word_mean >> 5)
+                                : 0;
 
     return word;
 }

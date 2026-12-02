@@ -20,6 +20,7 @@ set(PION1_VERSION "0.1.0")
 # ---------------------------------------------------------------------------
 set(PION1_DSP_SOURCES
     src/dsp/dac.c
+    src/dsp/fdn.c
     src/dsp/sine_amp.c
     src/synth.c
     src/synth_table.c

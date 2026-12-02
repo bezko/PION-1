@@ -185,10 +185,37 @@ release are voice settings latched at note start; the presets are slow
 release, and an attack still in progress is cut short so a key released
 mid-ramp never finishes it.
 
-When no voice is sounding for a whole word, `pion1_synth_tick()` returns
+>When no voice is sounding for a whole word, `pion1_synth_tick()` returns
 `0x55555555`, the 1-bit zero, and the modulator loop is reset — so silence
 is silent rather than shaped noise. Muting returns the same word rather
 than 0, which in this density domain is full negative DC.
+
+### The morphing filter (fdn.c)
+
+Every word, after the voice sum, the mix's mean feeds an eight-line
+feedback delay network (`src/dsp/fdn.c`): 32-word lines read through
+fractional taps and cross-coupled by a signed 8x8 matrix, whose output is
+folded back into the next word's bits as a constant. Taps of 32, 29, 23,
+19, 17, 13, 11 and 7 words put inharmonic resonances from ~488 Hz to
+~2.2 kHz, and the matrix morphs between two endpoints — diagonal
+(eight independent resonators) and scaled-Hadamard (one diffuse ringing
+mass) — under a console knob plus a shared LFO that wiggles the effective
+morph position. The morph is recomputed every 16th word, because a filter
+shape is a slow gesture, not a per-word signal.
+
+Each line's tap has a one-stage envelope (start, length in words, end,
+signed, unity = 32768) that retriggers on every note on; the `fade` preset
+blooms each note's resonance and decays over a second. Stability is a
+row-sum contract: each matrix row's coefficients are clamped to ±1.0 in
+16.16, and rows summing to less than unity keep every convex crossfade a
+contraction too. The reinjection product truncates toward zero — an
+arithmetic shift floors negatives toward −∞ and a ringing line settling
+from below would stick at −1 instead of reaching the exact 1-bit zero.
+
+The network costs ~300–400 cycles per word (~4 % of the audio core),
+512 bytes of state, and is armed-but-neutral by default (wet 0, static
+envelopes), so the synth's default sound is unchanged until the console
+turns it up.
 
 ---
 
