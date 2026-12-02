@@ -34,7 +34,11 @@ target_include_directories(pion1_dsp PUBLIC
     ${PION1_ROOT}/src
     ${PION1_ROOT}/src/dsp
 )
-target_link_libraries(pion1_dsp PUBLIC m)
+# libm is a separate library on Unix only; MSVC's maths is in its CRT and
+# there is no m.lib to link.
+if(NOT MSVC)
+    target_link_libraries(pion1_dsp PUBLIC m)
+endif()
 
 # ---- FLTK ----
 # Prefer fltk-config on POSIX: Debian's FLTKConfig.cmake leaves
@@ -91,6 +95,11 @@ else()
 endif()
 
 target_include_directories(pion1_studio PRIVATE src ${FLTK_INCLUDE_DIR})
+
+# SDL.h renames main() to SDL_main on Windows and expects SDL2main's
+# WinMain to call it; FLTK already provides a WinMain that calls main().
+# Keep main() as main, and call SDL_SetMainReady() before SDL_Init.
+target_compile_definitions(pion1_studio PRIVATE SDL_MAIN_HANDLED)
 
 if(FLTK_FOUND AND NOT FLTK_CONFIG)
     target_link_libraries(pion1_studio PRIVATE ${FLTK_LIBRARIES})

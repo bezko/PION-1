@@ -78,9 +78,13 @@ void pion1_fdn_init(pion1_fdn_t *f)
      */
     for (i = 0; i < PION1_FDN_LINES; i++) {
         for (j = 0; j < PION1_FDN_LINES; j++) {
-            uint32_t ones = (uint32_t)__builtin_popcount(i & j);
+            /* Parity of the three index bits, spelled out rather than
+             * __builtin_popcount, which MSVC (the Studio build on
+             * Windows) does not have. */
+            uint32_t x = i & j;
+            uint32_t odd = (x ^ (x >> 1) ^ (x >> 2)) & 1u;
 
-            f->mat_b[i][j] = (ones & 1u) ? -5734 : 5734;  /* 0.7/8 */
+            f->mat_b[i][j] = odd ? -5734 : 5734;  /* 0.7/8 */
         }
     }
 

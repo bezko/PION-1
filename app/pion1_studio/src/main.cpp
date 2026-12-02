@@ -4,6 +4,7 @@
 #include <FL/Fl_Double_Window.H>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "audio.h"
@@ -42,6 +43,10 @@ int main(int argc, char **argv)
     }
 
     if (want_audio) {
+        /* SDL_MAIN_HANDLED (CMakeLists.txt): our main() is a plain one,
+         * entered through FLTK's WinMain on Windows, so tell SDL it need
+         * not have run its own entry point first. */
+        SDL_SetMainReady();
         if (SDL_Init(SDL_INIT_AUDIO) != 0) {
             std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
             return 1;

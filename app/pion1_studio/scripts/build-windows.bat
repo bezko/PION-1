@@ -11,7 +11,8 @@ rem Set VCPKG_ROOT below if vcpkg lives somewhere else.
 if "%VCPKG_ROOT%"=="" set VCPKG_ROOT=C:\vcpkg
 cd /d "%~dp0\.."
 
-cmake -B build -G "Visual Studio 17 2022" -A x64 ^
+rem No -G: CMake picks the newest Visual Studio installed (2022, 2026, ...).
+cmake -B build -A x64 ^
       -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
       -DVCPKG_TARGET_TRIPLET=x64-windows
 cmake --build build --config Release
