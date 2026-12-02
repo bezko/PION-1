@@ -59,9 +59,6 @@ static int pion1_off_capture = -1;
 static int pion1_off_playback = -1;
 static int pion1_off_modclock = -1;
 
-/* The word index the capture DMA is currently reading. */
-static volatile uint32_t pion1_capture_read_word = 0;
-
 /*
  * Playback ring bookkeeping.
  *
@@ -293,37 +290,6 @@ uint32_t pion1_playback_ring_sample(uint32_t *dst, uint32_t words)
 uint32_t pion1_capture_ring_bits(void)
 {
     return PION1_CAPTURE_BITS;
-}
-
-uint32_t pion1_capture_bits_available(void)
-{
-    /*
-     * In circular mode with RING_SEL = read, the DMA's read address wraps
-     * back to the start of the ring when it reaches the end.  The address
-     * that the DMA will read NEXT is therefore the oldest sample that has
-     * not yet been consumed by the CPU.
-     *
-     * The number of words captured since the start is the distance from the
-     * current read position back to the start of the ring... but only if we
-     * know where the CPU last read up to.  We track that separately: the
-     * DSP core records the read position it last consumed.
-     */
-    uint32_t read_addr = (uint32_t)(uintptr_t)dma_hw->ch[PION1_DMA_CAPTURE].read_addr;
-    uint32_t read_word;
-
-    /* The address is within the ring; convert it to a word index. */
-    read_word = (read_addr - (uint32_t)(uintptr_t)pion1_capture_ring) >> 2;
-    read_word &= (PION1_CAPTURE_WORDS - 1u);
-
-    pion1_capture_read_word = read_word;
-
-    /*
-     * Words captured = (read_word - cpu_read_word) mod ring.
-     * The CPU-side read position lives in the DSP core; the ring position
-     * helper below returns the raw position and the DSP core does the
-     * arithmetic.
-     */
-    return read_word;
 }
 
 uint32_t pion1_playback_words_pending(void)

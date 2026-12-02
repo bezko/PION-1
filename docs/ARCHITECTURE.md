@@ -352,16 +352,20 @@ and two useful properties fall out of the layout:
 
 ## Parameter passing
 
-Core 0 writes parameters; core 1 reads them. The block is published with a
-single atomic store of a sequence number after the data is written, so core
-1 never sees a half-updated set of parameters:
+Core 0 writes parameters; core 1 reads them. There are two banks: core 0
+edits the inactive one in full and then publishes it with a single atomic
+store of the bank index, so core 1 never sees a half-updated set of
+parameters:
 
 ```c
-__atomic_store_n(&pion1_params.seq, generation, __ATOMIC_RELEASE);
+__atomic_store_n(&live_bank, staged_bank, __ATOMIC_RELEASE);
 ```
 
-On the RP2040 an aligned 32-bit store is atomic with respect to the other
-core, so this is sufficient without any lock.
+A snapshot taken by core 1 stays valid and untouched until the publish
+*after* next (the bank only becomes the staging target on the following
+round), so the audio loop can read the live bank directly without
+copying. On the RP2040 an aligned 32-bit store is atomic with respect to
+the other core, so this is sufficient without any lock.
 
 ---
 

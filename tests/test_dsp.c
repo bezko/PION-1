@@ -33,6 +33,7 @@
 #include "voices.h"
 #include "synth.h"
 #include "midi.h"
+#include "params.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -997,6 +998,214 @@ static void test_midi(void)
 
 /* ------------------------------------------------------------------ */
 
+/*
+ * Running status.
+ *
+ * Off by default (the shared console must keep its ASCII keys); enabled on
+ * a pure-MIDI port.  The cases that matter: a burst of note-ons with one
+ * status byte, running note-off, realtime not clearing it, system common
+ * clearing it, and a new explicit status replacing it.
+ */
+static void test_midi_running_status(void)
+{
+    pion1_midi_parser_t p;
+    pion1_midi_event_t ev;
+
+    SECTION("midi running status");
+
+    /* Default (console) mode: running status is OFF, so a data byte after a
+     * completed note goes back to the console, not into a new note. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    (void)pion1_midi_feed(&p, 0x90u);
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 100u);
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 60u, "first note parsed");
+    CHECK(pion1_midi_feed(&p, 64u) == 0,
+          "running status off: a stray data byte is a console key");
+    CHECK(pion1_midi_pop(&ev) == 0, "no second note when running status off");
+
+    /* Enabled: a stream of note-ons with a single status byte. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    pion1_midi_enable_running_status(&p, 1);
+    (void)pion1_midi_feed(&p, 0x90u);
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 100u);
+    (void)pion1_midi_feed(&p, 64u);
+    (void)pion1_midi_feed(&p, 100u);
+    (void)pion1_midi_feed(&p, 67u);
+    (void)pion1_midi_feed(&p, 100u);
+    CHECK(pion1_midi_pop(&ev) == 1 &&
+          ev.kind == PION1_MIDI_NOTE_ON && ev.pitch == 60u, "running note 1");
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 64u, "running note 2");
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 67u, "running note 3");
+    CHECK(pion1_midi_pop(&ev) == 0, "exactly three notes");
+
+    /* Running note-off. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    pion1_midi_enable_running_status(&p, 1);
+    (void)pion1_midi_feed(&p, 0x80u);
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 64u);
+    (void)pion1_midi_feed(&p, 62u);
+    (void)pion1_midi_feed(&p, 64u);
+    CHECK(pion1_midi_pop(&ev) == 1 &&
+          ev.kind == PION1_MIDI_NOTE_OFF && ev.pitch == 60u, "running off 1");
+    CHECK(pion1_midi_pop(&ev) == 1 &&
+          ev.kind == PION1_MIDI_NOTE_OFF && ev.pitch == 62u, "running off 2");
+
+    /* Realtime bytes do not clear running status. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    pion1_midi_enable_running_status(&p, 1);
+    (void)pion1_midi_feed(&p, 0x90u);
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 100u);
+    (void)pion1_midi_feed(&p, 0xF8u);   /* clock */
+    (void)pion1_midi_feed(&p, 64u);
+    (void)pion1_midi_feed(&p, 100u);
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 60u, "note before clock");
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 64u,
+          "running status survives a clock byte");
+
+    /* System common clears running status: the next data byte is a console
+     * key again even though running status is enabled. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    pion1_midi_enable_running_status(&p, 1);
+    (void)pion1_midi_feed(&p, 0x90u);
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 100u);
+    (void)pion1_midi_feed(&p, 0xF6u);   /* tune request clears running status */
+    CHECK(pion1_midi_feed(&p, 64u) == 0,
+          "system common clears running status");
+    CHECK(pion1_midi_pop(&ev) == 1 && ev.pitch == 60u,
+          "only the pre-clear note queued");
+    CHECK(pion1_midi_pop(&ev) == 0, "no note after running status cleared");
+
+    /* A new explicit status byte replaces the running status. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    pion1_midi_enable_running_status(&p, 1);
+    (void)pion1_midi_feed(&p, 0x90u);
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 100u);
+    (void)pion1_midi_feed(&p, 0x80u);   /* switch to note-off */
+    (void)pion1_midi_feed(&p, 60u);
+    (void)pion1_midi_feed(&p, 64u);
+    (void)pion1_midi_feed(&p, 62u);     /* running note-off now */
+    (void)pion1_midi_feed(&p, 64u);
+    CHECK(pion1_midi_pop(&ev) == 1 &&
+          ev.kind == PION1_MIDI_NOTE_ON && ev.pitch == 60u, "note on");
+    CHECK(pion1_midi_pop(&ev) == 1 &&
+          ev.kind == PION1_MIDI_NOTE_OFF && ev.pitch == 60u, "explicit note off");
+    CHECK(pion1_midi_pop(&ev) == 1 &&
+          ev.kind == PION1_MIDI_NOTE_OFF && ev.pitch == 62u,
+          "running status is now note-off");
+
+    /* Running status with a 1-byte message (program change): each data byte
+     * is its own complete message, consumed with no event. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    pion1_midi_enable_running_status(&p, 1);
+    (void)pion1_midi_feed(&p, 0xC0u);
+    CHECK(pion1_midi_feed(&p, 0x05u) == 1, "program change completes");
+    CHECK(pion1_midi_feed(&p, 0x07u) == 1,
+          "running-status program change consumed");
+    CHECK(pion1_midi_busy(&p) == 0, "idle after running program changes");
+    CHECK(pion1_midi_pop(&ev) == 0, "program changes queue nothing");
+
+    pion1_midi_reset_ring();
+}
+
+/* ------------------------------------------------------------------ */
+
+/*
+ * System common and the remaining channel messages.
+ *
+ * The defect these guard: non-sysex system common used to be lumped in with
+ * sysex (skip until 0xF7), so a tune request -- which has no terminator --
+ * left the parser swallowing the next console keys.  Each system-common
+ * message now has its real data-byte count and returns to idle.
+ */
+static void test_midi_system_common(void)
+{
+    pion1_midi_parser_t p;
+    pion1_midi_event_t ev;
+
+    SECTION("midi system common");
+
+    /* Tune request (0xF6): no data bytes, no terminator, must not swallow
+     * the next console key. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    CHECK(pion1_midi_feed(&p, 0xF6u) == 1, "tune request consumed");
+    CHECK(pion1_midi_busy(&p) == 0, "tune request leaves the parser idle");
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0,
+          "console key works after tune request");
+
+    /* Song position (0xF2): two data bytes, then idle. */
+    pion1_midi_init(&p);
+    CHECK(pion1_midi_feed(&p, 0xF2u) == 1, "song position consumed");
+    CHECK(pion1_midi_busy(&p) != 0, "song position needs data");
+    CHECK(pion1_midi_feed(&p, 0x00u) == 1, "SPP LSB");
+    CHECK(pion1_midi_feed(&p, 0x00u) == 1, "SPP MSB");
+    CHECK(pion1_midi_busy(&p) == 0, "idle after song position");
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0,
+          "console key works after song position");
+    CHECK(pion1_midi_pop(&ev) == 0, "song position queues nothing");
+
+    /* Song select (0xF3): one data byte. */
+    pion1_midi_init(&p);
+    (void)pion1_midi_feed(&p, 0xF3u);
+    CHECK(pion1_midi_busy(&p) != 0, "song select needs one byte");
+    (void)pion1_midi_feed(&p, 0x05u);
+    CHECK(pion1_midi_busy(&p) == 0, "idle after song select");
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0,
+          "console key works after song select");
+
+    /* MTC quarter frame (0xF1): one data byte. */
+    pion1_midi_init(&p);
+    (void)pion1_midi_feed(&p, 0xF1u);
+    (void)pion1_midi_feed(&p, 0x01u);
+    CHECK(pion1_midi_busy(&p) == 0, "idle after MTC");
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0, "console key works after MTC");
+
+    /* A note still parses right after system common. */
+    pion1_midi_init(&p);
+    (void)pion1_midi_feed(&p, 0xF6u);
+    CHECK(midi_expect(&p, 0x90u, 60u, 100u, PION1_MIDI_NOTE_ON, 60u),
+          "note parses after tune request");
+
+    /* 1-byte channel messages: program change and channel pressure. */
+    pion1_midi_reset_ring();
+    pion1_midi_init(&p);
+    CHECK(pion1_midi_feed(&p, 0xC0u) == 1, "program change status");
+    CHECK(pion1_midi_feed(&p, 0x05u) == 1, "program number consumed");
+    CHECK(pion1_midi_busy(&p) == 0, "idle after program change");
+    CHECK(pion1_midi_feed(&p, (uint8_t)'m') == 0,
+          "console key after program change");
+    CHECK(pion1_midi_pop(&ev) == 0, "program change queues nothing");
+
+    pion1_midi_init(&p);
+    CHECK(pion1_midi_feed(&p, 0xD0u) == 1, "channel pressure status");
+    CHECK(pion1_midi_feed(&p, 0x40u) == 1, "pressure consumed");
+    CHECK(pion1_midi_busy(&p) == 0, "idle after channel pressure");
+    CHECK(pion1_midi_pop(&ev) == 0, "channel pressure queues nothing");
+
+    /* Poly pressure (0xA0): two data bytes, no event. */
+    pion1_midi_init(&p);
+    CHECK(pion1_midi_feed(&p, 0xA0u) == 1, "poly pressure status");
+    CHECK(pion1_midi_feed(&p, 0x3Cu) == 1, "poly pressure note");
+    CHECK(pion1_midi_feed(&p, 0x40u) == 1, "poly pressure value");
+    CHECK(pion1_midi_busy(&p) == 0, "idle after poly pressure");
+    CHECK(pion1_midi_pop(&ev) == 0, "poly pressure queues nothing");
+
+    pion1_midi_reset_ring();
+}
+
 /* ------------------------------------------------------------------ */
 
 /*
@@ -1286,6 +1495,47 @@ static void test_synth_pitch(void)
           "(%.1f %% of the power at %.1f Hz)", share * 100.0, f0);
 }
 
+static void test_params(void)
+{
+    const uint32_t *a;
+    const uint32_t *b;
+
+    SECTION("params");
+
+    /* Before the first publish the live bank is the all-zero one, i.e.
+     * the audio core reads silence rather than garbage. */
+    a = pion1_params_read();
+    CHECK(a[PION1_P_MASTER] == 0u && a[PION1_P_SYNTH_ON] == 0u,
+          "the boot bank reads as zero");
+
+    pion1_params_stage_set(PION1_P_MASTER, 111u);
+    pion1_params_stage_set(PION1_P_SYNTH_ON, 1u);
+
+    /* Staging must not disturb what the reader sees. */
+    CHECK(pion1_params_read()[PION1_P_MASTER] == 0u,
+          "staging does not touch the live bank");
+    CHECK(pion1_params_stage_get(PION1_P_MASTER) == 111u,
+          "stage_get returns the staged value");
+
+    pion1_params_publish();
+    a = pion1_params_read();
+    CHECK(a[PION1_P_MASTER] == 111u && a[PION1_P_SYNTH_ON] == 1u,
+          "a publish makes the staged bank live");
+
+    pion1_params_stage_set(PION1_P_MASTER, 222u);
+    pion1_params_publish();
+    b = pion1_params_read();
+    CHECK(b != a, "the second publish flips to the other bank");
+    CHECK(b[PION1_P_MASTER] == 222u, "the second publish is live");
+    CHECK(a[PION1_P_MASTER] == 111u,
+          "a snapshot survives the publish after the one that made it");
+
+    /* Out-of-range indices are ignored and read back as zero. */
+    pion1_params_stage_set(PION1_N_PARAMS, 5u);
+    CHECK(pion1_params_stage_get(PION1_N_PARAMS) == 0u,
+          "an out-of-range index reads back as zero");
+}
+
 int main(void)
 {
     printf("PION/1 DSP test suite\n");
@@ -1302,6 +1552,9 @@ int main(void)
     test_dac();
     test_synth_pitch();
     test_midi();
+    test_midi_running_status();
+    test_midi_system_common();
+    test_params();
 
     printf("\n---------------------\n");
     printf("%d checks, %d failures\n", g_checks, g_failures);

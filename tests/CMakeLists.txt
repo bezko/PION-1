@@ -27,6 +27,7 @@ add_executable(test_dsp
     ${PION1_ROOT}/src/dsp/sine_table.c
     ${PION1_ROOT}/src/dsp/voices.c
     ${PION1_ROOT}/src/midi.c
+    ${PION1_ROOT}/src/params.c
 )
 
 target_include_directories(test_dsp PRIVATE

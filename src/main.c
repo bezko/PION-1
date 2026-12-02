@@ -67,6 +67,11 @@ static const uint32_t k_fm_index_steps[] = { 0u, 32u, 64u, 90u, 128u, 192u, 256u
  *
  * The parser state and the event ring belong to the producer side; the
  * audio core only pops events.  See src/midi.h for the threading contract.
+ *
+ * Running status stays OFF on this shared console port (the default), so
+ * ASCII keys keep working between notes.  A future pure-MIDI DIN/USB-MIDI
+ * port would call pion1_midi_enable_running_status(&parser, 1) and feed
+ * every byte to the parser.
  */
 static pion1_midi_parser_t g_midi;
 
@@ -93,7 +98,8 @@ static volatile uint32_t g_drop_words;
  * synth only sounds while a key is down.  A steady tone at the modulator's
  * maximum stable input removes that ambiguity: it is the loudest thing the
  * 1-bit stream can carry, and it is on continuously.  't' toggles it; the
- * synth is frozen (and re-initialised on the way back) while it runs.
+ * voice bank is frozen while it runs but note events are still tracked,
+ * so a chord held across the toggle survives it.
  */
 static volatile uint32_t g_test_tone;
 
@@ -184,7 +190,6 @@ static void core1_main(void)
 {
     const uint32_t word_period_us = 1000000u / PION1_WORDS_PER_SEC; /* 64 us */
     absolute_time_t next = get_absolute_time();
-    uint32_t idle_words = 0;
 
     /* Test-tone state, audio core only. */
     pion1_dac_t tone_dac;
@@ -208,6 +213,32 @@ static void core1_main(void)
 
         next = delayed_by_us(next, word_period_us);
         sleep_until(next);
+
+        /*
+         * Drain note events.  Done in both modes so a test tone never
+         * starves the ring: notes that arrive while a tone runs are
+         * applied to the bank and survive the toggle.  The ring is
+         * bounded, so this loop cannot run long: at most 64 events, and
+         * normally zero or one.  Draining once per word (64 us) keeps
+         * note timing to well under a millisecond from the byte arriving.
+         */
+        {
+            pion1_midi_event_t ev;
+
+            while (pion1_midi_pop(&ev)) {
+                switch (ev.kind) {
+                case PION1_MIDI_NOTE_ON:
+                    pion1_synth_note_on(&g_synth, ev.pitch);
+                    break;
+                case PION1_MIDI_NOTE_OFF:
+                    pion1_synth_note_off(&g_synth, ev.pitch);
+                    break;
+                default:
+                    pion1_synth_all_notes_off(&g_synth);
+                    break;
+                }
+            }
+        }
 
         if (tone_mode) {
             uint32_t b;
@@ -277,10 +308,13 @@ static void core1_main(void)
             }
         } else {
             if (tone_mode_prev != PION1_TONE_OFF) {
-                /* Coming back from a test tone: a clean bank, with the
-                 * console settings re-applied below. */
+                /* Coming back from a test tone: the bank is up to date
+                 * (the ring kept being drained below), so sounding
+                 * voices resume.  Force the console settings to be
+                 * re-applied; the synth's DAC loop is reset by the
+                 * silence path on its first quiet word, so no test-tone
+                 * residue crosses over. */
                 tone_mode_prev = PION1_TONE_OFF;
-                pion1_synth_init(&g_synth);
                 transpose_applied = 0x7FFFFFFF;
                 fm_ratio_applied = 0xFFFFFFFFu;
                 fm_index_applied = 0xFFFFFFFFu;
@@ -309,30 +343,6 @@ static void core1_main(void)
                 pion1_synth_set_transpose(&g_synth, transpose_applied);
             }
 
-            /*
-             * Drain note events.  The ring is bounded, so this loop cannot
-             * run long: at most 64 events, and normally zero or one.
-             * Draining once per word (64 us) keeps note timing to well
-             * under a millisecond from the byte arriving.
-             */
-            {
-                pion1_midi_event_t ev;
-
-                while (pion1_midi_pop(&ev)) {
-                    switch (ev.kind) {
-                    case PION1_MIDI_NOTE_ON:
-                        pion1_synth_note_on(&g_synth, ev.pitch);
-                        break;
-                    case PION1_MIDI_NOTE_OFF:
-                        pion1_synth_note_off(&g_synth, ev.pitch);
-                        break;
-                    default:
-                        pion1_synth_all_notes_off(&g_synth);
-                        break;
-                    }
-                }
-            }
-
             pion1_synth_set_enabled(&g_synth, p[PION1_P_SYNTH_ON] != 0u);
             word = pion1_synth_tick(&g_synth, p[PION1_P_MASTER]);
         }
@@ -344,12 +354,8 @@ static void core1_main(void)
              * word.  The next push will succeed once the DMA has consumed
              * something.
              */
-            idle_words++;
             g_drop_words = g_drop_words + 1u;
-        } else {
-            idle_words = 0;
         }
-        (void)idle_words;
     }
 }
 
@@ -413,7 +419,7 @@ static void announce(void)
            gpio_get_function(PION1_PIN_PLAYBACK_OUT) ==
                GPIO_FUNC_PIO0 ? "PIO" : "NOT PIO");
     printf("midi: note on/off on this port (0x90/0x80), pitch only; "
-           "no velocity, no CC\n");
+           "no velocity; CC 120/123 = all notes off\n");
     /*
      * The playback ring address, because the DMA's ring wrap is an address
      * mask: a ring that is not 2048-byte aligned silently plays whatever is
@@ -506,15 +512,17 @@ static void verify_output_pin(void)
                 hi = pc;
             }
         }
-        printf("  window %2lu: ones %.1f%%, popcount %2lu..%2lu %s\n",
+        printf("  window %2lu: ones %lu.%lu%%, popcount %2lu..%2lu %s\n",
                (unsigned long)b,
-               100.0 * (double)ones_w / (double)(PION1_CAPTURE_WORDS * 32u),
+               /* Thousandths of a percent, printed as d.d: integer math,
+                * because the firmware carries no floating point. */
+               (unsigned long)((ones_w * 1000u) /
+                               (PION1_CAPTURE_WORDS * 32u) / 10u),
+               (unsigned long)((ones_w * 1000u) /
+                               (PION1_CAPTURE_WORDS * 32u) % 10u),
                (unsigned long)lo, (unsigned long)hi,
                (hi - lo >= 6u) ? "<- audio" : "");
 
-        if (b == 19u) {
-            break;
-        }
         /* The probe runs for seconds: keep feeding the watchdog, or the
          * board resets in the middle of the measurement. */
         watchdog_update();
@@ -617,8 +625,17 @@ int main(void)
                     announce();
                     continue;
                 case 'q':
-                    printf("bye\n");
-                    return 0;
+                    /* There is no OS to return to: core 1 is still
+                     * rendering and the DMAs are still running, so the
+                     * only clean way out is a reboot.  Let the CDC line
+                     * drain first so the farewell is not lost. */
+                    printf("bye; rebooting\n");
+                    sleep_ms(100);
+                    watchdog_reboot(0, 0, 0);
+                    while (1) {
+                        /* Wait for the watchdog reset. */
+                    }
+                    break;
                 case 'm':
                     pion1_params_stage_set(PION1_P_SYNTH_ON,
                         pion1_params_stage_get(PION1_P_SYNTH_ON) ? 0u : 1u);

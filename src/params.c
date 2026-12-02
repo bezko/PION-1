@@ -3,66 +3,54 @@
 #include "params.h"
 
 /*
- * The block is placed in RAM so that it is writable and so that it is not
- * in the XIP region (which would make the publish store slow and would
- * need a flash write).
+ * The two banks live in RAM rather than flash: they are written at
+ * console speed and read at the audio rate, and an XIP write would be
+ * slow and destructive.
  */
 #if defined(__not_in_flash)
-__not_in_flash("params") pion1_params_t pion1_params;
-#else
-pion1_params_t pion1_params;
+__not_in_flash("params")
 #endif
+static uint32_t banks[PION1_PARAM_BANKS][PION1_N_PARAMS];
 
-/* The staging bank is only touched by core 0. */
-static uint32_t staged[PION1_N_PARAMS];
+/*
+ * Index of the bank core 1 is allowed to read.  Written by core 0 only,
+ * with a release store; read by core 1 with an acquire load.  Starts at
+ * bank 0 (all zeros, i.e. muted) so core 1 reads silence before the
+ * first publish.
+ */
+static volatile uint32_t live_bank = 0u;
+
+/* The bank core 0 is currently staging into; starts as the other one. */
+static uint32_t staged_bank = 1u;
 
 void pion1_params_publish(void)
 {
-    uint32_t i;
-
-    for (i = 0; i < PION1_N_PARAMS; i++) {
-        pion1_params.params[i] = staged[i];
-    }
-    pion1_params.generation++;
-    /*
-     * Publish last.  On the RP2040 an aligned 32-bit store is atomic with
-     * respect to the other core, and the compiler will not move the
-     * preceding stores past it because the parameter block is volatile from
-     * the reader's point of view.
-     */
-    __atomic_store_n(&pion1_params.seq, pion1_params.generation,
-                     __ATOMIC_RELEASE);
+    /* The whole staging bank has been written before this store; the
+     * release makes the writes visible to a reader that acquires the
+     * new index. */
+    __atomic_store_n(&live_bank, staged_bank, __ATOMIC_RELEASE);
+    staged_bank = 1u - staged_bank;
 }
 
 const uint32_t *pion1_params_read(void)
 {
-    uint32_t seq;
+    uint32_t bank = __atomic_load_n(&live_bank, __ATOMIC_ACQUIRE);
 
-    do {
-        seq = __atomic_load_n(&pion1_params.seq, __ATOMIC_ACQUIRE);
-        if (seq == 0u) {
-            break;      /* nothing published yet */
-        }
-    } while (0);
-
-    return pion1_params.params;
+    return banks[bank];
 }
 
 /* Staging helpers, core 0 only. */
-void pion1_params_stage_set(uint32_t index, uint32_t value);
-uint32_t pion1_params_stage_get(uint32_t index);
-
 void pion1_params_stage_set(uint32_t index, uint32_t value)
 {
     if (index < PION1_N_PARAMS) {
-        staged[index] = value;
+        banks[staged_bank][index] = value;
     }
 }
 
 uint32_t pion1_params_stage_get(uint32_t index)
 {
     if (index < PION1_N_PARAMS) {
-        return staged[index];
+        return banks[staged_bank][index];
     }
     return 0;
 }

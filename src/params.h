@@ -2,14 +2,19 @@
  * PION/1 -- shared parameter block.
  *
  * Core 0 owns the UI and writes parameters; core 1 reads them.  The block
- * is double buffered: core 0 fills the inactive buffer and then publishes
- * it with a single atomic store of the sequence number.  Core 1 picks up a
- * new buffer only when the sequence number changes, so it never sees a
- * half-written set of parameters.
+ * is double buffered for real: core 0 edits the *inactive* bank and then
+ * publishes it with a single atomic store of the bank index.  Core 1
+ * loads the index and reads only that bank, so it never sees a
+ * half-written set of parameters -- not even mid-publish.
  *
- * The block lives in RAM (not flash) and is aligned so that the publish
- * store is atomic: on the RP2040 a naturally aligned 32-bit store is
- * atomic with respect to other cores.
+ * A snapshot returned by pion1_params_read() stays valid and untouched
+ * until the publish *after* next (the bank only becomes the staging
+ * target on the following round), so one iteration of the audio loop can
+ * read it directly without copying.
+ *
+ * The banks live in RAM (not flash): they are written at console speed
+ * and read at the audio rate, and the RP2040's aligned 32-bit stores are
+ * atomic with respect to the other core.
  */
 #ifndef PION1_PARAMS_H
 #define PION1_PARAMS_H
@@ -39,38 +44,24 @@ enum {
     PION1_P_VERSION = 15
 };
 
-typedef struct {
-    uint32_t seq;                 /* sequence number of the live bank */
-    uint32_t generation;          /* bumped on every publish */
-    uint32_t params[PION1_N_PARAMS];
-    uint32_t reserved[4];
-} pion1_params_t;
-
 /*
- * The live block.  Declared in params.c so that both cores agree on one
- * instance and the linker places it in a known location.
- */
-extern pion1_params_t pion1_params;
-
-/*
- * Publish the staged bank.  Called by core 0 only.
- *
- * The sequence number is bumped *after* the data is written and the publish
- * is done with the sequence number as the last thing written, so a reader
- * that sees a new sequence number also sees the new data.  On a single
- * core this is trivially true; the store is also the release barrier.
+ * Publish the staged bank.  Called by core 0 only: the whole inactive
+ * bank has been written before the store that makes it live, and that
+ * store is a release, so a reader that sees the new index also sees the
+ * new data.
  */
 void pion1_params_publish(void);
 
 /*
- * Read the live parameters.  Called by core 1 only.  Returns a pointer to
- * a stable snapshot; the pointer is valid until the next publish.
+ * Read the live parameters.  Called by core 1 only.  Returns a pointer
+ * into the live bank, valid and untouched until the publish after next.
  */
 const uint32_t *pion1_params_read(void);
 
 /*
  * Staging helpers, core 0 only.  They edit the bank that the next
- * pion1_params_publish() will copy into the live block.
+ * pion1_params_publish() will make live.  An out-of-range index is
+ * ignored (set) and reads back as zero (get).
  */
 void pion1_params_stage_set(uint32_t index, uint32_t value);
 uint32_t pion1_params_stage_get(uint32_t index);

@@ -131,16 +131,6 @@ int pion1_capture_loopback(uint32_t *dst, uint32_t words);
  * rendered and queued for the DMA).  Returns the number copied. */
 uint32_t pion1_playback_ring_sample(uint32_t *dst, uint32_t words);
 
-/*
- * The capture ring's write position, in bits.
- *
- * The DMA runs in circular mode over the whole ring, so the amount of data
- * captured is the difference between the current and the initial read
- * position.  Reading the DMA's current read address gives the position
- * directly.
- */
-uint32_t pion1_capture_bits_available(void);
-
 /* Pointer to the capture ring and its length in bits. */
 const uint32_t *pion1_capture_ring_ptr(void);
 uint32_t pion1_capture_ring_bits(void);
