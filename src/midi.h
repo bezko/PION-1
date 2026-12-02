@@ -12,8 +12,22 @@
  * This POC decodes note on/off (pitch only; velocity is ignored) and the
  * all-notes-off controllers (120 and 123).  Everything else -- pitch bend,
  * CC, program change, aftertouch, sysex -- is consumed and dropped.
- * Running status is intentionally NOT implemented, so that a byte below
- * 0x80 outside a message can still be handed to the console.
+ *
+ * Running status is opt-in per port (pion1_midi_enable_running_status) and
+ * is OFF by default.  On the shared USB CDC console a byte below 0x80
+ * outside a message must still reach the console as a key, so running
+ * status stays off there.  A pure-MIDI transport (a 31250 baud DIN input on
+ * a UART, or a USB-MIDI endpoint) enables it, because real MIDI devices
+ * omit repeated status bytes.  The two behaviours cannot coexist on one
+ * byte stream: a running-status data byte and a console key occupy the same
+ * value range, so each port picks one.  A transport that enables running
+ * status must feed every byte to pion1_midi_feed(), not split off console
+ * keys.
+ *
+ * System common messages (0xF0..0xF7) are parsed with their real data-byte
+ * counts and clear running status; only sysex (0xF0) is open-ended and
+ * skipped until end-of-exclusive.  System realtime (0xF8..0xFF) never
+ * disturbs a message in progress or the running status.
  *
  * Threading
  * ---------
@@ -57,10 +71,22 @@ typedef struct {
     uint8_t need;     /* data bytes the message needs in total */
     uint8_t have;     /* data bytes collected so far */
     uint8_t data[2];
+    uint8_t running;  /* last channel status, retained for running status */
+    uint8_t allow_running; /* 1 = re-arm from `running` on a stray data byte */
 } pion1_midi_parser_t;
 
-/* Reset the parser to "between messages".  Does not touch the event ring. */
+/* Reset the parser to "between messages".  Does not touch the event ring.
+ * Running status is disabled (console-safe); see below. */
 void pion1_midi_init(pion1_midi_parser_t *p);
+
+/*
+ * Enable or disable running status for this port.  Off by default so a
+ * stray data byte on the shared console is handed back as a key.  Enable it
+ * on a pure-MIDI transport (DIN / USB-MIDI) where every byte is MIDI and
+ * devices omit repeated status bytes.  Disabling also clears the retained
+ * status.  Does not touch the event ring.
+ */
+void pion1_midi_enable_running_status(pion1_midi_parser_t *p, int enable);
 
 /*
  * Feed one received byte.

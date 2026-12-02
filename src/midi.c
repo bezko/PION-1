@@ -70,6 +70,16 @@ void pion1_midi_init(pion1_midi_parser_t *p)
     p->have = 0u;
     p->data[0] = 0u;
     p->data[1] = 0u;
+    p->running = 0u;
+    p->allow_running = 0u;   /* console-safe default: see midi.h */
+}
+
+void pion1_midi_enable_running_status(pion1_midi_parser_t *p, int enable)
+{
+    p->allow_running = enable ? 1u : 0u;
+    if (!enable) {
+        p->running = 0u;
+    }
 }
 
 int pion1_midi_busy(const pion1_midi_parser_t *p)
@@ -81,6 +91,8 @@ int pion1_midi_busy(const pion1_midi_parser_t *p)
  * Decode a completed message.  Returns 1 if an event was queued.
  *
  * `status` still holds the status byte; `data` holds the message bytes.
+ * System-common statuses (0xF1..0xF3) land in the default arm: consumed,
+ * no event.
  */
 static int decode(pion1_midi_parser_t *p)
 {
@@ -108,53 +120,69 @@ static int decode(pion1_midi_parser_t *p)
 
     default:
         /* Pitch bend, channel pressure, program change, poly pressure,
-         * and anything else: no event, no error.  Velocity and CC are out
-         * of scope for this POC. */
+         * system common, and anything else: no event, no error.  Velocity
+         * and CC are out of scope for this POC. */
         return 0;
     }
+}
+
+/* Data-byte count for a channel status byte (0x80..0xEF). */
+static uint8_t channel_need(uint8_t status)
+{
+    uint8_t type = (uint8_t)(status & 0xF0u);
+
+    return (type == 0xC0u || type == 0xD0u) ? 1u : 2u;
+}
+
+/*
+ * Finish the message in progress: decode it, then return to "between
+ * messages".  `running` is left as-is -- a channel status keeps it for
+ * running status, and system common already cleared it on arrival.
+ */
+static int complete(pion1_midi_parser_t *p)
+{
+    int queued = decode(p);
+
+    p->status = 0u;
+    p->need = 0u;
+    p->have = 0u;
+
+    return queued ? 2 : 1;
 }
 
 int pion1_midi_feed(pion1_midi_parser_t *p, uint8_t byte)
 {
     /* System realtime (0xF8..0xFF) may appear between any two bytes of a
-     * message; it must not disturb the message in progress. */
+     * message; it must not disturb the message in progress, and it does
+     * not clear running status. */
     if (byte >= 0xF8u) {
         return 1;
     }
 
-    /* System common (0xF0..0xF7): sysex and friends.  Drop the message in
-     * progress and swallow data bytes until end-of-exclusive.  This POC
-     * does not buffer sysex; it only guarantees that a sysex block cannot
-     * be mistaken for a note message.  (0xF7 clears the skip state.) */
+    /* System common (0xF0..0xF7).  Each message has its own data-byte
+     * count; all of them clear running status.  Only sysex (0xF0) is
+     * open-ended and skipped until end-of-exclusive. */
     if (byte >= 0xF0u) {
-        p->status = (byte == 0xF7u) ? 0u : 0xF0u;
-        p->need = 0u;
-        p->have = 0u;
-        return 1;
-    }
-
-    if (byte & 0x80u) {
-        uint8_t type = (uint8_t)(byte & 0xF0u);
-
-        p->status = byte;
+        p->running = 0u;
         p->have = 0u;
         p->data[0] = 0u;
         p->data[1] = 0u;
 
-        switch (type) {
-        case 0x80u:   /* note off        */
-        case 0x90u:   /* note on         */
-        case 0xA0u:   /* poly pressure   */
-        case 0xB0u:   /* control change  */
-        case 0xE0u:   /* pitch bend      */
-            p->need = 2u;
+        switch (byte) {
+        case 0xF0u:   /* sysex: skip data until 0xF7 or the next status */
+            p->status = 0xF0u;
+            p->need = 0u;
             break;
-        case 0xC0u:   /* program change  */
-        case 0xD0u:   /* channel pressure*/
+        case 0xF1u:   /* MTC quarter frame */
+        case 0xF3u:   /* song select */
+            p->status = byte;
             p->need = 1u;
             break;
-        default:
-            /* 0xF0.., handled above; nothing else is a channel message. */
+        case 0xF2u:   /* song position pointer */
+            p->status = byte;
+            p->need = 2u;
+            break;
+        default:      /* 0xF4/0xF5 undefined, 0xF6 tune request, 0xF7 EOX */
             p->status = 0u;
             p->need = 0u;
             break;
@@ -162,37 +190,56 @@ int pion1_midi_feed(pion1_midi_parser_t *p, uint8_t byte)
         return 1;
     }
 
+    if (byte & 0x80u) {
+        /* A channel status byte starts a new message and becomes the
+         * running status.  (0xF0.. was handled above.) */
+        p->status = byte;
+        p->running = byte;
+        p->need = channel_need(byte);
+        p->have = 0u;
+        p->data[0] = 0u;
+        p->data[1] = 0u;
+        return 1;
+    }
+
+    /* --- a data byte (below 0x80) --- */
+
     /* Inside a sysex block: every data byte belongs to it, not to the
      * console.  The block ends at the 0xF7 handled above. */
     if (p->status == 0xF0u) {
         return 1;
     }
 
-    /* A data byte with no message open is not MIDI: hand it back so the
-     * console can act on it.  This is what keeps 'm', 'o', 'v' ... usable
-     * between notes. */
-    if (p->status == 0u) {
-        return 0;
+    /* A message is open: collect its data bytes. */
+    if (p->status != 0u) {
+        if (p->have < p->need) {
+            p->data[p->have] = byte;
+            p->have++;
+        }
+        if (p->have < p->need) {
+            return 1;
+        }
+        return complete(p);
     }
 
-    if (p->have < p->need) {
-        p->data[p->have] = byte;
-        p->have++;
+    /* No message open.  With running status enabled (a pure-MIDI port), a
+     * data byte re-arms the last channel message.  On the shared console
+     * port running status is off, so this falls through and the byte is
+     * handed back as a console key. */
+    if (p->allow_running && p->running != 0u) {
+        p->status = p->running;
+        p->need = channel_need(p->running);
+        p->have = 1u;
+        p->data[0] = byte;
+        p->data[1] = 0u;
+        if (p->have < p->need) {
+            return 1;
+        }
+        return complete(p);
     }
 
-    if (p->have < p->need) {
-        return 1;
-    }
-
-    {
-        int queued = decode(p);
-
-        /* No running status: the next byte must be a status byte.  That is
-         * what makes an ASCII key unambiguous again after the message. */
-        p->status = 0u;
-        p->need = 0u;
-        p->have = 0u;
-
-        return queued ? 2 : 1;
-    }
+    /* A data byte with no message open and no running status is not MIDI:
+     * hand it back so the console can act on it.  This is what keeps 'm',
+     * 'o', 'v' ... usable between notes on the shared port. */
+    return 0;
 }
