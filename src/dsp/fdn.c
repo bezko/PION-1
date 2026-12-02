@@ -494,7 +494,13 @@ int32_t PION1_RAMFUNC(pion1_fdn_tick)(pion1_fdn_t *f, int32_t x)
         }
     }
 
-    /* --- wet output for the next word --- */
+    /* --- wet output for the next word ---
+     * The eight taps are scaled by 1/sqrt(8) (181/512): the usual FDN
+     * output gain, so all eight at unity sum to about one line's level
+     * instead of clipping the voice.  |out| <= 8 * 32768 = 2^18, so the
+     * product fits; division truncates toward zero, keeping exact
+     * silence exact. */
+    out = (out * 181) / 512;
     out = (int32_t)(((int64_t)out * (int64_t)f->wet) >> 16);
 
     /* --- write: the input plus the matrix reinjection of this word's

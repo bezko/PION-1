@@ -119,7 +119,7 @@ typedef struct {
     uint32_t wet;                       /* 0..65536, 65536 = unity */
 
     /* Output volume of each tap, signed Q15 (32768 = unity, the default):
-     * the output is sum(tap * envelope * volume) * wet. */
+     * the output is sum(tap * envelope * volume) / sqrt(8) * wet. */
     int32_t tap_vol[PION1_FDN_LINES];
 
     /* Multiplier on the live (morphed) matrix, 16.16, 0..2.0; 65536, the

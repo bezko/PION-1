@@ -20,8 +20,9 @@ board over its USB CDC console port.
   - *Taps*: each of the eight delay lines' delay and output volume
     (-100..+100 %), and key tracking (0-100 %; at 100 % an octave up
     halves every delay, so the resonances follow the note). The volumes set the filter's level: Studio pins the
-    firmware's wet at 100 % and starts every volume at 0, which is as
-    silent as the board's boot state. On connecting, Studio sends the
+    firmware's wet at 100 % and starts every volume at 100 %, so the
+    filter is heard from the start (the board boots with it off; all
+    volumes at 0 is that dry sound). On connecting, Studio sends the
     board whatever differs from its boot state.
   - *Matrix A* / *Matrix B*: every entry of both 8×8 reinjection matrices,
     with each row's sum |row| (red at 1.00 or more: that line can ring

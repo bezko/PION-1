@@ -17,13 +17,8 @@ void pion1_model_firmware(Pion1Model *m)
 
 void pion1_model_defaults(Pion1Model *m)
 {
-    uint32_t i;
-
     pion1_model_firmware(m);
     m->param[PION1_PARAM_FDN_WET] = 65536;
-    for (i = 0; i < 8u; i++) {
-        m->param[PION1_PARAM_FDN_TAP_VOL + i] = 0;
-    }
 }
 
 void pion1_model_apply(Pion1Synth *s, const Pion1Model *oldm,

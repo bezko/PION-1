@@ -263,7 +263,7 @@ computed at note on, and again when tracking or a tap changes; it is never
 computed per word. The tap parameters read back the base delays. At 0 the
 taps are exactly as set.
 
-The output is `wet · Σ tap · envelope · volume`, with a signed volume per
+The output is `wet · Σ tap · envelope · volume / √8`, with a signed volume per
 tap (unity by default). A **coefficient multiplier** (0–2.0, default 1.0)
 scales the live matrix after the A/B lerp, at relerp time; each scaled
 coefficient is clamped to the same −65535..+65536 range as the matrices,

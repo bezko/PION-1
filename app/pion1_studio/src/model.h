@@ -33,8 +33,9 @@ void pion1_model_firmware(Pion1Model *m);
 /*
  * The editor's starting point: the boot state, except that the filter's
  * level is set by the per-tap volumes rather than wet, so wet is pinned
- * at 100 % and every tap volume starts at 0.  The sound is the same as
- * the boot sound (the filter is silent either way).
+ * at 100 % and the taps keep the firmware's 100 %.  The filter is
+ * therefore heard from the start, so its settings are too; lowering
+ * every tap volume to 0 gives the boot sound.
  */
 void pion1_model_defaults(Pion1Model *m);
 

@@ -1931,7 +1931,7 @@ static void test_fdn_out_controls(void)
 
             energy[k] += (int64_t)y * y;
             if (k == 1u && i == 32u) {
-                CHECK(y == -20000, "line 0 (tap 32) inverted: %ld", (long)y);
+                CHECK(y == -7070, "line 0 (tap 32) inverted, times 1/sqrt 8: %ld", (long)y);
             }
         }
     }
@@ -2140,7 +2140,8 @@ static void test_fdn(void)
     out = pion1_fdn_tick(&f, 0);
     CHECK(out == 0, "... and still one word out (word 1)");
     out = pion1_fdn_tick(&f, 0);
-    CHECK(out == 10000, "a 2-word tap delays by two words (got %ld)",
+    /* 10000 / sqrt 8, the output gain: 10000 * 181 / 512. */
+    CHECK(out == 3535, "a 2-word tap delays by two words (got %ld)",
           (long)out);
     out = pion1_fdn_tick(&f, 0);
     CHECK(out == 0, "and it is gone again (word 3)");
@@ -2168,7 +2169,7 @@ static void test_fdn(void)
      *
      * At morph 0 the steady line value is x / (1 - 0.6) = 2.5x; the
      * single active tap reads the line, so the wet output settles at
-     * 2.5x.  B is a contraction too, so morphing must stay bounded
+     * 2.5x / sqrt 8.  B is a contraction too, so morphing must stay bounded
      * everywhere. */
     pion1_fdn_init(&f);
     pion1_fdn_set_wet(&f, 65536u);
@@ -2179,7 +2180,8 @@ static void test_fdn(void)
         (void)pion1_fdn_tick(&f, 10000);
     }
     out = pion1_fdn_tick(&f, 10000);
-    CHECK(out > 20000 && out < 30000,
+    /* 2.5x through the 1/sqrt 8 output gain: ~8840. */
+    CHECK(out > 7800 && out < 9800,
           "morph A settles at x/(1-0.6) (got %ld)", (long)out);
 
     pion1_fdn_set_morph(&f, 65535u);

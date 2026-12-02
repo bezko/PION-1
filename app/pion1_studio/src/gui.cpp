@@ -427,7 +427,7 @@ private:
         auto *n = new Fl_Box(X + 10, y, W - 20, 34,
             "Each voice has its own filter, after its oscillator and before its "
             "amp envelope.  Its output is the sum of the taps at these volumes; "
-            "all at 0 (the default) is silent.");
+            "all at 0 is the dry sound.");
         n->align(FL_ALIGN_LEFT | FL_ALIGN_TOP | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
         n->labelsize(11);
         g->end();
