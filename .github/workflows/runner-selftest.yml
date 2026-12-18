@@ -1,9 +1,0 @@
-name: runner-selftest
-on:
-  workflow_dispatch:
-jobs:
-  selftest:
-    runs-on: [self-hosted, homelab]
-    steps:
-      - name: Host info
-        run: echo "host=$(hostname) user=$(whoami)"; uname -sm; nproc
